@@ -26,6 +26,7 @@ from .workflows.harness_errors import HarnessError
 from .workflows.harness_paths import prune_profiles
 from .workflows.harness_store import HarnessStore
 from .workflows.operation_service import Operations
+from .workflows.session_sync import SessionSyncCoordinator
 
 
 class ShutdownDrainError(RuntimeError):
@@ -59,9 +60,11 @@ class Runtime:
     dsh: DshBridge = field(init=False, repr=False)
     harness_store: HarnessStore = field(init=False, repr=False)
     operations: Operations = field(init=False, repr=False)
+    session_sync: SessionSyncCoordinator = field(init=False, repr=False)
 
     def __post_init__(self):
         self.harness_store = HarnessStore(self.root)
+        self.harness_store.backfill_legacy_sessions_from_disk(self.root, workflows=self.workflows)
         self.workflows.harness_store = self.harness_store
         self.operations = Operations(self.harness_store, self.studio)
         self.operations.events = self.events
@@ -69,6 +72,7 @@ class Runtime:
         if callable(getattr(self.operations, "is_job_active", None)):
             self.studio.is_operation_job_active = self.operations.is_job_active
         self.dsh = DshBridge(self)
+        self.session_sync = SessionSyncCoordinator(self)
         self.studio.dsh = self.dsh
         self.studio.prompt_turn = partial(run_prompt_turn, self)
         self.store.on_change = self._on_gallery_change
@@ -268,6 +272,7 @@ class Runtime:
             return True
 
         sessions_drained = True
+        sync_drained = True
         studio_drained = True
         ops_drained = True
         workflow_drained = True
@@ -277,6 +282,10 @@ class Runtime:
         def _remaining(cap: float | None = None) -> float:
             rem = max(0.0, deadline - time.monotonic())
             return min(rem, cap) if cap is not None else rem
+
+        session_sync = getattr(self, "session_sync", None)
+        if session_sync is not None and callable(getattr(session_sync, "begin_close", None)):
+            session_sync.begin_close()
 
         try:
             hs_shutdown = self.harness_sessions.shutdown
@@ -295,6 +304,9 @@ class Runtime:
                 self.dsh.shutdown()
             finally:
                 try:
+                    if session_sync is not None and callable(getattr(session_sync, "shutdown", None)):
+                        if session_sync.shutdown(wait_timeout=_remaining(hs_timeout)) is False:
+                            sync_drained = False
                     sessions_drained = _drain_session_workers(_remaining(hs_timeout)) and sessions_drained
                 finally:
                     try:
@@ -336,6 +348,8 @@ class Runtime:
                         still_alive: list[str] = []
                         if not sessions_drained:
                             still_alive.append("harness_sessions")
+                        if not sync_drained:
+                            still_alive.append("session_sync")
                         if not studio_drained:
                             still_alive.append("studio")
                         if not ops_drained:

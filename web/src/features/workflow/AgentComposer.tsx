@@ -103,9 +103,9 @@ export function AgentComposer({
   }, [onChange, recentVersion, stashedDraftRef, value])
 
   const parsed = useMemo(() => parseSlash(value, caret), [value, caret])
-  const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked && !commandState.previewing
+  const canMenuFromText = parsed?.mode === 'menu' && !commandState.locked
   const prevCanMenuRef = useRef(canMenuFromText)
-  const menuVisible = slashOpen && !commandState.locked && !commandState.previewing
+  const menuVisible = slashOpen && !commandState.locked
 
   useEffect(() => {
     const wasOpen = prevSlashOpenRef.current
@@ -376,7 +376,7 @@ export function AgentComposer({
   }
 
   function openSlashByButton() {
-    if (commandState.locked || commandState.previewing) return
+    if (commandState.locked) return
     if (menuVisible) {
       dismissSlash(false)
       return
@@ -461,7 +461,7 @@ export function AgentComposer({
       {banner}
 
       <div className="agent-compose-box">
-        {!commandState.previewing && <ChatImages session={session} entries={images.entries} remove={images.remove} />}
+        <ChatImages session={session} entries={images.entries} remove={images.remove} />
         <textarea
           ref={textareaRef}
           rows={2}
@@ -543,7 +543,7 @@ export function AgentComposer({
             className="iconbtn sm agent-slash-trigger"
             aria-label={C.agent.slash.open}
             aria-expanded={menuVisible}
-            disabled={commandState.locked || commandState.previewing}
+            disabled={commandState.locked}
             onClick={openSlashByButton}
           >
             /

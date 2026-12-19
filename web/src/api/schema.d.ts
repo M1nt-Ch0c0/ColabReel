@@ -1209,7 +1209,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows/agent/sessions/{key}/activate": {
+    "/api/workflows/agent/sessions/{key}/target": {
         parameters: {
             query?: never;
             header?: never;
@@ -1218,8 +1218,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Activate Agent Session */
-        post: operations["activate_agent_session_api_workflows_agent_sessions__key__activate_post"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Agent Session Target */
+        patch: operations["update_agent_session_target_api_workflows_agent_sessions__key__target_patch"];
+        trace?: never;
+    };
+    "/api/workflows/agent/sessions/{key}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sync Agent Session */
+        post: operations["sync_agent_session_api_workflows_agent_sessions__key__sync_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1244,7 +1261,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/workflows/agent/conversations/{key}/composer": {
+    "/api/workflows/agent/composer": {
         parameters: {
             query?: never;
             header?: never;
@@ -1253,8 +1270,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Sync Agent Composer */
-        post: operations["sync_agent_composer_api_workflows_agent_conversations__key__composer_post"];
+        /** Sync Stage Composer */
+        post: operations["sync_stage_composer_api_workflows_agent_composer_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1943,6 +1960,7 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Workspace */
             workspace?: ("workflow" | "image" | "video") | null;
+            target?: components["schemas"]["SessionTarget"] | null;
             /** Origin */
             origin?: ("studio" | "host" | "goal" | "retry") | null;
             /** Proposals */
@@ -2018,6 +2036,7 @@ export interface components {
              * @enum {string}
              */
             workspace?: "workflow" | "image" | "video";
+            target: components["schemas"]["SessionTarget"];
             /** Updated At */
             updated_at: string;
             /**
@@ -2057,20 +2076,7 @@ export interface components {
         };
         /** AgentSessionCreate */
         AgentSessionCreate: {
-            /** Scope */
-            scope: string;
-            /**
-             * Workspace
-             * @default workflow
-             * @enum {string}
-             */
-            workspace?: "workflow" | "image" | "video";
-            /** Run Id */
-            run_id?: string | null;
-            /** Draft Id */
-            draft_id?: string | null;
-            /** Composer Scope */
-            composer_scope?: string | null;
+            target?: components["schemas"]["SessionTarget"];
             /**
              * Title
              * @default
@@ -2110,7 +2116,7 @@ export interface components {
             images?: (components["schemas"]["ChatImageUpload"] | components["schemas"]["ChatImageRef"])[];
             /** History */
             history?: components["schemas"]["AgentMessage"][];
-            workflow: components["schemas"]["WorkflowDraftInput"];
+            workflow?: components["schemas"]["WorkflowDraftInput"] | null;
             /**
              * Topic
              * @default
@@ -2129,9 +2135,8 @@ export interface components {
              * @enum {string}
              */
             workspace?: "workflow" | "image" | "video";
+            target?: components["schemas"]["SessionTarget"] | null;
             composer?: components["schemas"]["ComposerContext"] | null;
-            /** Composer Scope */
-            composer_scope?: string | null;
             /**
              * Composer Client
              * @default
@@ -2739,6 +2744,8 @@ export interface components {
         CreateRunInput: {
             /** Request Id */
             request_id?: string | null;
+            /** Draft Id */
+            draft_id?: string | null;
             /** Workflow Id */
             workflow_id?: string | null;
             workflow?: components["schemas"]["WorkflowDraftInput"] | null;
@@ -4859,8 +4866,6 @@ export interface components {
         };
         /** Rewrite */
         Rewrite: {
-            /** Composer Scope */
-            composer_scope?: string | null;
             /** Conversation Key */
             conversation_key?: string | null;
             /** Text */
@@ -5034,6 +5039,46 @@ export interface components {
             references: components["schemas"]["References"];
             /** Slot */
             slot: string;
+        };
+        /** SessionSyncResult */
+        SessionSyncResult: {
+            /** Synced */
+            synced: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "synced" | "up_to_date" | "skipped_busy" | "unsupported" | "disconnected" | "not_found" | "epoch_reset";
+            /**
+             * Added Count
+             * @default 0
+             */
+            added_count?: number;
+            /**
+             * Upgraded Count
+             * @default 0
+             */
+            upgraded_count?: number;
+            /**
+             * In Progress
+             * @default false
+             */
+            in_progress?: boolean;
+        };
+        /**
+         * SessionTarget
+         * @description Canonical working target for an interactive assistant session or exchange.
+         */
+        SessionTarget: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "image" | "video" | "workflow_run" | "workflow_draft" | "none";
+            /** Run Id */
+            run_id?: string | null;
+            /** Draft Id */
+            draft_id?: string | null;
         };
         /** Shot */
         Shot: {
@@ -5658,6 +5703,7 @@ export interface components {
             command?: components["schemas"]["AgentCommandCall"] | null;
             /** Workspace */
             workspace?: ("workflow" | "image" | "video") | null;
+            target?: components["schemas"]["SessionTarget"] | null;
             /** Origin */
             origin?: ("studio" | "host" | "goal" | "retry") | null;
             /** Proposals */
@@ -10351,7 +10397,7 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
-                scope?: string | null;
+                include_background?: boolean;
             };
             header?: never;
             path?: never;
@@ -10430,7 +10476,51 @@ export interface operations {
             };
         };
     };
-    activate_agent_session_api_workflows_agent_sessions__key__activate_post: {
+    update_agent_session_target_api_workflows_agent_sessions__key__target_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SessionTarget"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentSession"];
+                };
+            };
+            /** @description 统一错误响应 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description 统一错误响应 */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    sync_agent_session_api_workflows_agent_sessions__key__sync_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -10447,7 +10537,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AgentSession"];
+                    "application/json": components["schemas"]["SessionSyncResult"];
                 };
             };
             /** @description 统一错误响应 */
@@ -10550,13 +10640,11 @@ export interface operations {
             };
         };
     };
-    sync_agent_composer_api_workflows_agent_conversations__key__composer_post: {
+    sync_stage_composer_api_workflows_agent_composer_post: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                key: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
@@ -10596,7 +10684,9 @@ export interface operations {
     };
     conversation_timeline_api_workflows_agent_conversations__key__timeline_get: {
         parameters: {
-            query?: never;
+            query?: {
+                sync?: boolean;
+            };
             header?: never;
             path: {
                 key: string;

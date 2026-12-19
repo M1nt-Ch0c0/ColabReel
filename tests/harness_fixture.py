@@ -57,7 +57,7 @@ def stateful_model(
     runtime=None,
     url: str | None = None,
     turn_reply=None,
-    plugin_version: str = "1.5.0",
+    plugin_version: str = "1.6.0",
     capabilities: dict[str, bool] | None = None,
 ):
     """Connect a stateful simulated host DSH plugin over real WebSocket to `runtime.dsh`."""
@@ -70,6 +70,7 @@ def stateful_model(
             "plan_events": True,
             "host_approval": True,
             "host_turn_stream": True,
+            "session_sync": True,
         }
         if capabilities is None
         else dict(capabilities)
@@ -87,6 +88,13 @@ def stateful_model(
         commands=[],
         sessions_seen=set(),
         session_history={},
+        session_created_at={},
+        session_turns={},
+        session_seq={},
+        sync_requests=[],
+        forget_requests=[],
+        sync_handler=None,
+        fail_forget_once=False,
         counter=0,
         fork_counter=0,
         default_model={"provider": "openai", "model": "test"},
@@ -229,11 +237,17 @@ def stateful_model(
                 async def emit(ev: dict) -> None:
                     await send_frame(sock, {"type": "stream", "req_id": req_id, "event": ev})
 
+                created_at = state.session_created_at.setdefault(session_id, int(time.time() * 1000))
+                start_seq = state.session_seq.get(session_id, 0) + 1
+                state.session_seq[session_id] = start_seq
+
                 try:
                     await emit({
                         "type": "session",
                         "state": "reused" if is_reused else "new",
                         "process_id": os.getpid(),
+                        "dsh_created_at": created_at,
+                        "dsh_start_seq": start_seq,
                     })
 
                     if "SESSION_ARCHIVED" in message:
@@ -345,8 +359,40 @@ def stateful_model(
 
                     hist.append({"role": "user", "content": message})
                     hist.append({"role": "assistant", "content": answer})
-                    await emit({"type": "done", "message": answer})
-                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"settled": True}})
+                    end_seq = state.session_seq.get(session_id, start_seq) + 1
+                    state.session_seq[session_id] = end_seq
+                    state.session_turns.setdefault(session_id, []).append({
+                        "rpc_id": payload.get("turn_id"),
+                        "user": message,
+                        "answer": answer,
+                        "tools": [],
+                        "blocks": [{"type": "text", "text": answer}] if answer else [],
+                        "state": "done",
+                        "origin": "studio",
+                        **({"command": command} if command else {}),
+                        "dsh_created_at": created_at,
+                        "dsh_start_seq": start_seq,
+                        "dsh_end_seq": end_seq,
+                    })
+                    await emit({
+                        "type": "done",
+                        "message": answer,
+                        "dsh_created_at": created_at,
+                        "dsh_start_seq": start_seq,
+                        "dsh_end_seq": end_seq,
+                    })
+                    await send_frame(sock, {
+                        "type": "response",
+                        "req_id": req_id,
+                        "ok": True,
+                        "status": 200,
+                        "data": {
+                            "settled": True,
+                            "dsh_created_at": created_at,
+                            "dsh_start_seq": start_seq,
+                            "dsh_end_seq": end_seq,
+                        },
+                    })
                 except Exception as exc:
                     await emit({"type": "error", "code": "model_error", "message": str(exc)})
                     await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 502, "code": "model_error", "error": str(exc)})
@@ -407,14 +453,93 @@ def stateful_model(
                     child_id = f"dsh-fork-{state.fork_counter:03d}"
                     state.sessions_seen.add(child_id)
                     state.session_history[child_id] = list(state.session_history.get(sid, ()))
-                    await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"session_id": child_id}})
+                    child_created = int(time.time() * 1000)
+                    state.session_created_at[child_id] = child_created
+                    parent_seq = state.session_seq.get(sid)
+                    if parent_seq is not None:
+                        state.session_seq[child_id] = parent_seq
+                    state.session_turns[child_id] = list(state.session_turns.get(sid, ()))
+                    await send_frame(sock, {
+                        "type": "response",
+                        "req_id": req_id,
+                        "ok": True,
+                        "status": 200,
+                        "data": {
+                            "session_id": child_id,
+                            "dsh_created_at": child_created,
+                            "last_dsh_seq": parent_seq,
+                        },
+                    })
                 elif op == "forget":
                     sid = str(payload.get("session_id") or "")
+                    state.forget_requests.append(sid)
+                    if state.fail_forget_once:
+                        state.fail_forget_once = False
+                        await send_frame(sock, {"type": "response", "req_id": req_id, "ok": False, "status": 500, "code": "internal_error"})
+                        return
                     state.sessions_seen.discard(sid)
                     state.session_history.pop(sid, None)
+                    state.session_created_at.pop(sid, None)
+                    state.session_turns.pop(sid, None)
+                    state.session_seq.pop(sid, None)
                     with state.cancel_lock:
                         state.armed_goals.discard(sid)
                     await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": {"ok": True}})
+                elif op == "sync_session":
+                    state.sync_requests.append(dict(payload))
+                    if callable(state.sync_handler):
+                        custom = state.sync_handler(payload)
+                        if custom.get("_error"):
+                            await send_frame(sock, {
+                                "type": "response",
+                                "req_id": req_id,
+                                "ok": False,
+                                "status": custom.get("status", 502),
+                                "code": custom.get("code", "model_error"),
+                                "error": custom.get("error", ""),
+                            })
+                        else:
+                            await send_frame(sock, {"type": "response", "req_id": req_id, "ok": True, "status": 200, "data": custom})
+                        return
+                    sid = str(payload.get("session_id") or "")
+                    if sid not in state.sessions_seen and sid not in state.session_turns:
+                        await send_frame(sock, {
+                            "type": "response", "req_id": req_id, "ok": True, "status": 200,
+                            "data": {"status": "not_found", "dsh_created_at": None, "cursor": None, "epoch_reset": False,
+                                     "in_progress": False, "truncated": False, "skipped_turns": 0, "turns": []},
+                        })
+                        return
+                    created_at = state.session_created_at.get(sid)
+                    exp_created = payload.get("expected_created_at")
+                    since_seq = payload.get("since_seq")
+                    max_turns = max(1, min(int(payload.get("max_turns") or 60), 60))
+                    epoch_reset = exp_created is not None and created_at is not None and exp_created != created_at
+                    all_turns = list(state.session_turns.get(sid, ()))
+                    if epoch_reset or since_seq is None:
+                        selected = all_turns
+                    else:
+                        selected = [t for t in all_turns if int(t.get("dsh_end_seq", -1)) > int(since_seq)]
+                    skipped = max(0, len(selected) - max_turns)
+                    truncated = skipped > 0
+                    if truncated:
+                        selected = selected[-max_turns:]
+                    cursor = state.session_seq.get(sid)
+                    if selected:
+                        cursor = max(int(t["dsh_end_seq"]) for t in selected)
+                    status = "epoch_reset" if epoch_reset else ("synced" if selected else "up_to_date")
+                    await send_frame(sock, {
+                        "type": "response", "req_id": req_id, "ok": True, "status": 200,
+                        "data": {
+                            "status": status,
+                            "dsh_created_at": created_at,
+                            "cursor": cursor,
+                            "epoch_reset": epoch_reset,
+                            "in_progress": False,
+                            "truncated": truncated,
+                            "skipped_turns": skipped,
+                            "turns": selected,
+                        },
+                    })
                 elif op == "llm":
                     model = str(payload.get("model") or (state.default_model or {}).get("model") or "test")
                     provider = str(payload.get("provider") or (state.default_model or {}).get("provider") or "openai")

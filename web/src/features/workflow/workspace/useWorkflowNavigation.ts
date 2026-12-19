@@ -1,47 +1,57 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../../../api/client'
 import { normalizeWorkflowDef, normalizeWorkflowRun, type WfDef, type WfRun } from '../../../api/types'
+import { requestId } from '../../../lib/util'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { useWorkflowSelection } from '../WorkflowBoard'
 import { applyCoordinatorOverlays } from './useRunEditor'
 import { flushRunSaves, getRunCoordinator, notifyCoordinator } from './useRunSaveQueue'
 import { workflowLink } from './workflowNavigation'
-import type { CarriedChat, OpenRunOptions, OpenTplOptions, PendingRunAction } from './workflowTypes'
+import type { OpenRunOptions, OpenTplOptions } from './workflowTypes'
 
 export function useWorkflowNavigation() {
   const run = useStore(s => s.wfRun)
+  const wfDraft = useStore(s => s.wfDraft)
   const loadWf = useStore(s => s.loadWf)
   const setRun = useStore(s => s.setWfRun)
+  const setWfDraft = useStore(s => s.setWfDraft)
+  const updateWfDraft = useStore(s => s.updateWfDraft)
   const toast = useStore(s => s.toast)
 
-  const [draftState, setDraftState] = useState<{
-    tpl: WfDef
-    gen: number
-    draftId?: string
-    pendingAction?: PendingRunAction | null
-  } | null>(null)
+  const [draftGen, setDraftGen] = useState(0)
   const [library, setLibrary] = useState(false)
   const [loadingInitialRun, setLoadingInitialRun] = useState(() => {
     const state = useStore.getState()
-    if (state.wfRun) return false
+    if (state.wfRun || state.wfDraft) return false
     if (new URLSearchParams(location.search).get('workflow') || state.status?.workflow_active?.id) return true
     return !state.wfData || state.wfData.runs.length > 0
   })
-  const [carriedChat, setCarriedChat] = useState<(CarriedChat & { runId: string }) | null>(null)
   const selection = useWorkflowSelection()
   const requestSeq = useRef(0)
   const committedGen = useRef(0)
   const explicitNavSeq = useRef(0)
   const activeFetchRef = useRef<AbortController | null>(null)
+  const lastLocalDraftIdRef = useRef<string | null>(wfDraft?.draftId ?? null)
 
   const isNavGenCurrent = useCallback((gen: number) => committedGen.current === gen, [])
   const getExplicitNavSeq = useCallback(() => explicitNavSeq.current, [])
-  const clearCarriedChat = useCallback(() => { setCarriedChat(null) }, [])
   const consumePendingAction = useCallback(() => {
-    setDraftState(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
-    setCarriedChat(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
-  }, [])
+    updateWfDraft(prev => (prev?.pendingAction ? { ...prev, pendingAction: null } : prev))
+  }, [updateWfDraft])
+
+  useEffect(() => {
+    if (!wfDraft) {
+      lastLocalDraftIdRef.current = null
+      return
+    }
+    if (wfDraft.draftId !== lastLocalDraftIdRef.current) {
+      lastLocalDraftIdRef.current = wfDraft.draftId
+      const gen = ++committedGen.current
+      setDraftGen(gen)
+      workflowLink()
+    }
+  }, [wfDraft])
 
   const openTpl = useCallback(async (d: WfDef, withAgent = false, opts?: OpenTplOptions) => {
     if (!opts?.draftId) explicitNavSeq.current++
@@ -52,16 +62,24 @@ export function useWorkflowNavigation() {
     if (prevRunId) await flushRunSaves(prevRunId, { flushActiveInput: true })
     if (requestSeq.current !== req) return
     const gen = ++committedGen.current
+    const normalized = normalizeWorkflowDef(d)
+    const draftId = opts?.draftId || requestId()
+    lastLocalDraftIdRef.current = draftId
     selection.select('')
     if (withAgent) selection.setAgentOpen(true)
-    setCarriedChat(null)
     setRun(null)
-    setDraftState({ tpl: normalizeWorkflowDef(d), gen, draftId: opts?.draftId, pendingAction: opts?.pendingAction ?? null })
+    setDraftGen(gen)
+    setWfDraft({
+      draftId,
+      workflow: normalized,
+      topic: opts?.topic ?? normalized.default_topic ?? '',
+      pendingAction: opts?.pendingAction ?? null,
+    })
     setLibrary(false)
     workflowLink()
-  }, [selection, setRun])
+  }, [selection, setRun, setWfDraft])
 
-  const openRun = useCallback(async (id: string, handoff?: CarriedChat, opts?: OpenRunOptions) => {
+  const openRun = useCallback(async (id: string, opts?: OpenRunOptions) => {
     const isAuto = !!opts?.auto
     if (!isAuto) explicitNavSeq.current++
     const startExplicitSeq = explicitNavSeq.current
@@ -89,8 +107,7 @@ export function useWorkflowNavigation() {
           || liveCoord.shotEditGeneration !== startShotEditGen
           || (!!startAckRev && liveCoord.acknowledgedRevision !== startAckRev)
         if (sameRun && mutatedDuringGet) {
-          if (handoff) setCarriedChat({ runId: id, ...handoff })
-          setDraftState(null)
+          setWfDraft(null)
           setLibrary(false)
           return
         }
@@ -126,8 +143,7 @@ export function useWorkflowNavigation() {
         const idToSelect = params.get('workflow') === id ? params.get('node') || '' : ''
         const selectedId = committed.workflow.steps.some(s => s.id === idToSelect) ? idToSelect : ''
         selection.select(selectedId)
-        setCarriedChat(handoff ? { runId: committed.id, ...handoff } : null)
-        setDraftState(null)
+        setWfDraft(null)
         setRun(committed)
         setLibrary(false)
         workflowLink(committed.id, selectedId)
@@ -139,7 +155,7 @@ export function useWorkflowNavigation() {
     } finally {
       if (activeFetchRef.current === controller) activeFetchRef.current = null
     }
-  }, [selection, setRun, toast])
+  }, [selection, setRun, setWfDraft, toast])
 
   const commitDraftRun = useCallback((gen: number, nextRun: WfRun): boolean => {
     if (committedGen.current !== gen) return false
@@ -147,23 +163,23 @@ export function useWorkflowNavigation() {
     requestSeq.current++
     activeFetchRef.current?.abort()
     const committed = applyCoordinatorOverlays(normalizeWorkflowRun(nextRun), getRunCoordinator(nextRun.id))
-    setDraftState(null)
+    setWfDraft(null)
     setRun(committed)
     setLibrary(false)
     workflowLink(committed.id, '')
     return true
-  }, [setRun])
+  }, [setRun, setWfDraft])
 
   useEffect(() => {
     const req = requestSeq.current
     let alive = true
     void loadWf().then(async () => {
       const state = useStore.getState()
-      const id = new URLSearchParams(location.search).get('workflow')
-        || state.status?.workflow_active?.id
-        || state.wfData?.runs[0]?.id
+      const urlRunId = new URLSearchParams(location.search).get('workflow')
+      const id = urlRunId
+        || (!state.wfDraft ? (state.status?.workflow_active?.id || state.wfData?.runs[0]?.id) : undefined)
       if (id && !state.wfRun && requestSeq.current === req) {
-        await openRun(id, undefined, { auto: true })
+        await openRun(id, { auto: true })
       }
     }).finally(() => {
       if (alive) setLoadingInitialRun(false)
@@ -187,20 +203,18 @@ export function useWorkflowNavigation() {
   }, [])
 
   return {
-    draft: draftState?.tpl ?? null,
-    draftId: draftState?.draftId,
-    pendingAction: draftState?.pendingAction ?? null,
+    draft: wfDraft?.workflow ?? null,
+    draftId: wfDraft?.draftId,
+    pendingAction: wfDraft?.pendingAction ?? null,
     consumePendingAction,
-    draftKey: draftState?.gen ?? committedGen.current,
-    draftGen: draftState?.gen ?? committedGen.current,
-    navGen: draftState?.gen ?? committedGen.current,
+    draftKey: wfDraft?.draftId || String(draftGen),
+    draftGen,
+    navGen: committedGen.current,
     isNavGenCurrent,
     getExplicitNavSeq,
     loadingInitialRun,
     library,
     setLibrary,
-    carriedChat,
-    clearCarriedChat,
     selection,
     openTpl,
     openRun,

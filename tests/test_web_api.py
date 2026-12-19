@@ -236,7 +236,7 @@ class WebTests(unittest.TestCase):
 
     def test_chat_images_stay_scoped_and_generation_requires_approval(self):
         prefix = "/api/workflows/agent"
-        scope = "cr_" + "b" * 32
+        scope = "as_" + "b" * 32
         chat = prefix + "/conversations/" + scope
         raw = png((9, 8))
 
@@ -245,7 +245,7 @@ class WebTests(unittest.TestCase):
 
         def turn_err(images, message="look", expected=400):
             return self.req("POST", prefix + "/turn", expected=expected, json={
-                "workspace": "image", "composer_scope": scope, "message": message, "images": images,
+                "workspace": "image", "conversation_key": scope, "message": message, "images": images,
             })
 
         with stateful_model(self.root, runtime=self.s, url=self.url):
@@ -258,7 +258,7 @@ class WebTests(unittest.TestCase):
                 "op": "submit_image", "idempotency_key": "chat-frame", "spec": {"prompt": "Evening light"},
             }])
             result = self.turn_sse({
-                "workspace": "image", "composer_scope": scope, "message": message, "images": [upload(raw)],
+                "workspace": "image", "conversation_key": scope, "message": message, "images": [upload(raw)],
             })[-1]
             self.assertEqual(result["operations"][0]["state"], "awaiting_approval")
             self.assertIsNone(result["operations"][0]["items"][0]["job_id"])
@@ -274,7 +274,7 @@ class WebTests(unittest.TestCase):
 
     def test_harness_operation_and_composer_live_contract(self):
         prefix = "/api/workflows/agent"
-        scope = "cr_" + "a" * 32
+        scope = "as_" + "a" * 32
         revision = "b" * 32
         self.assert_error_envelope(self.req("GET", prefix + "/operations", auth=False, expected=401), "unauthorized")
         source = self.req("POST", "/api/rounds/import?kind=image&name=Sunset", data=png()).json()["id"]
@@ -287,7 +287,7 @@ class WebTests(unittest.TestCase):
 
         def turn(name, args):
             events = self.turn_sse({
-                "workspace": "image", "composer_scope": scope, "composer": {"prompt": "Blue light", "revision": cur_rev[0]},
+                "workspace": "image", "conversation_key": scope, "composer": {"prompt": "Blue light", "revision": cur_rev[0]},
                 "message": "USE_CREATIVE_TOOL " + json.dumps([name, args]),
             })
             self.assertEqual(events[-1]["type"], "done", events)
@@ -311,8 +311,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual((op["scope_key"], op["state"]), (scope, "awaiting_approval"))
             self.assertFalse(self.s.studio.snapshot()["queue"])
             url = prefix + "/operations/" + op["operation_id"]
-            self.assertEqual(self.req("GET", prefix + "/operations?scope_key=cr_" + "a" * 32).json()["operations"], [op])
-            other_ops = self.req("GET", prefix + "/operations?scope_key=cr_" + "b" * 32).json()
+            self.assertEqual(self.req("GET", prefix + "/operations?scope_key=" + scope).json()["operations"], [op])
+            other_ops = self.req("GET", prefix + "/operations?scope_key=as_" + "b" * 32).json()
             self.assertEqual(other_ops["operations"], [])
             self.assertTrue(isinstance(other_ops.get("revision"), str) and other_ops["revision"])
             for ref in op["references"]:
@@ -353,19 +353,19 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.req("GET", prefix + "/conversations/" + scope).json()["exchanges"][-1]["proposals"][0]["status"], "undone")
 
     def test_direct_dsh_turn_shares_the_browser_composer(self):
-        scope = "cr_" + uuid.uuid4().hex
+        scope = "as_" + uuid.uuid4().hex
         client = uuid.uuid4().hex
         revision = uuid.uuid4().hex
         prompt = "镜头沿着山脊移动" * 100
         context = {"mode": "image", "revision": revision, "prompt": prompt}
-        route = f"/api/workflows/agent/conversations/{scope}/composer"
+        route = "/api/workflows/agent/composer"
 
         def sync(rev, **extra):
             return self.req("POST", route, json={"client": client, "workspace": "image", "revision": rev, **extra}).json()
 
         with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host):
             done = self.turn_sse({
-                "workspace": "image", "composer_scope": scope, "composer_client": client, "composer": context,
+                "workspace": "image", "conversation_key": scope, "composer_client": client, "composer": context,
                 "message": 'USE_CREATIVE_TOOL ["studio_read_context",{}]',
             })[-1]
             self.assertEqual(json.loads(done["message"])["composer"]["prompt"], prompt)
@@ -380,8 +380,7 @@ class WebTests(unittest.TestCase):
             before = host.tool(scope, "studio_read_context", {})
             self.assertEqual((before["workspace"], before["composer"]["prompt"]), ("image", "x"))
             self.assertEqual(host.tool(scope, "studio_generation", {"op": "prepare"})["parameters"]["prompt"], "x")
-            # An unrelated session and another tab must not receive this draft.
-            self.assertIsNone(host.tool("independent", "studio_read_context", {})["composer"])
+            # Another tab cannot steal the active composer client lease; an unrelated foreign host session reads latest stage composer.
             self.assertGreater(sync(revision, client=uuid.uuid4().hex)["retry_after_ms"], 0)
             patch1 = sync(revision)["patch"]
             self.assertEqual(patch1["changes"], {"prompt": "x", "mode": "image", "width": 768, "height": 768, "mask_id": None})
@@ -405,8 +404,9 @@ class WebTests(unittest.TestCase):
                     self.assertIn("studio_read_context", details["hint"])
 
     def test_reopened_composer_can_publish_offline_edits_after_the_previous_tab_closes(self):
-        scope = "cr_" + uuid.uuid4().hex
-        route = f"/api/workflows/agent/conversations/{scope}/composer"
+        sess = self.req("POST", "/api/workflows/agent/sessions", json={"target": {"kind": "image"}}).json()
+        scope = sess["key"]
+        route = "/api/workflows/agent/composer"
         old = {"client": uuid.uuid4().hex, "workspace": "image", "revision": uuid.uuid4().hex, "claim": True}
         new = {**old, "client": uuid.uuid4().hex, "revision": uuid.uuid4().hex}
 
@@ -447,12 +447,13 @@ class WebTests(unittest.TestCase):
 
     def test_dsh_host_uses_the_run_bound_to_the_conversation(self):
         request_id = uuid.uuid4().hex
-        scope = f"wr_{request_id}"
+        draft_id = f"wr_{request_id}"
         sessions = "/api/workflows/agent/sessions"
-        first = self.req("POST", sessions, json={"scope": scope}).json()
-        second = self.req("POST", sessions, json={"scope": scope}).json()
-        self.assertEqual(first["key"], scope)
+        first = self.req("POST", sessions, json={"target": {"kind": "workflow_draft", "draft_id": draft_id}}).json()
+        second = self.req("POST", sessions, json={"target": {"kind": "workflow_draft", "draft_id": draft_id}}).json()
+        self.assertTrue(first["key"].startswith("as_"))
         self.assertTrue(second["key"].startswith("as_"))
+        self.assertNotEqual(first["key"], second["key"])
         bridge = ToolBridge(runtime=self.s)
         host = {"session_id": second["key"]}
         self.assertEqual(bridge.handle("/context", host)["steps"], [])
@@ -461,6 +462,8 @@ class WebTests(unittest.TestCase):
             "request_id": request_id, "topic": "Saved topic",
             "workflow": {"name": "Shared run", "steps": [{"id": "script", "type": "llm_script"}]},
         }, expected=201).json()["run"]
+        # Both draft sessions are promoted atomically to workflow_run(run["id"]).
+        self.assertEqual(self.s.harness_store.get_session(first["key"])["target"], {"kind": "workflow_run", "run_id": run["id"]})
         self.assertEqual(self.s.harness_store.get_session(second["key"])["run_id"], run["id"])
         context = bridge.handle("/context", host)
         self.assertEqual([step["id"] for step in context["steps"]], ["script"])
@@ -474,25 +477,25 @@ class WebTests(unittest.TestCase):
         other = self.req("POST", "/api/workflows/runs", json={
             "topic": "Other run", "workflow": run["workflow"],
         }, expected=201).json()["run"]
-        mismatched = self.req("POST", sessions, json={"scope": scope, "run_id": other["id"]}).json()
-        context = bridge.handle("/context", {"session_id": mismatched["key"]})
-        self.assertEqual(context["topic"], first_context["topic"])
-        self.assertEqual(context["revision"], first_context["revision"])
+        other_sess = self.req("POST", sessions, json={"target": {"kind": "workflow_run", "run_id": other["id"]}}).json()
+        other_ctx = bridge.handle("/context", {"session_id": other_sess["key"]})
+        self.assertEqual(other_ctx["topic"], "Other run")
+        self.assertEqual(other_ctx["revision"], editor_revision(other))
 
     def test_prompt_turns_are_visible_in_the_selected_conversation(self):
         agent = "/api/workflows/agent"
-        scope = "cr_" + uuid.uuid4().hex
         sessions = agent + "/sessions"
-        def choose(scope, workspace):
-            self.req("POST", sessions, json={"scope": scope, "workspace": workspace})
-            return self.req("POST", sessions, json={"scope": scope, "workspace": workspace}).json()["key"]
+
+        def create_sess(target):
+            return self.req("POST", sessions, json={"target": target}).json()["key"]
 
         def history(key, *, timeline=True):
             path = f"{agent}/conversations/{key}"
             return self.req("GET", path + ("/timeline" if timeline else "")).json()["exchanges"]
 
-        key = choose(scope, "image")
-        body = {"composer_scope": scope, "conversation_key": key, "text": "HOLD_ACTIVE_TURN"}
+        other_img = create_sess({"kind": "image"})
+        key = create_sess({"kind": "image"})
+        body = {"conversation_key": key, "text": "HOLD_ACTIVE_TURN"}
         with stateful_model(self.root, runtime=self.s, url=self.url) as (_, host), ThreadPoolExecutor() as pool:
             waiting = pool.submit(self.req, "POST", "/api/prompt", json=body)
             try:
@@ -501,7 +504,7 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(row["state"], "working")
                 self.assertEqual(history(key, timeline=False), [])
                 self.assertIn("HOLD_ACTIVE_TURN", row["user"])
-                self.assertEqual(history(scope), [])
+                self.assertEqual(history(other_img), [])
                 self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
                 read_history = workflow_api.recent_exchanges
 
@@ -529,7 +532,7 @@ class WebTests(unittest.TestCase):
                 {"id": "motion", "type": "h3_prompt", "config": {"scenes_from": "stage", "workflow": "t2va"}},
             ]}})
             rid = run["id"]
-            run_key = choose(rid, "workflow")
+            run_key = create_sess({"kind": "workflow_run", "run_id": rid})
             self.req("POST", f"/api/workflows/runs/{rid}/start", json={}, expected=202)
             for _ in range(100):
                 run = self.s.workflows.get_run(rid)
@@ -537,12 +540,23 @@ class WebTests(unittest.TestCase):
                     break
                 time.sleep(.05)
             self.assertEqual(run["status"], "done", run["error"])
-            board, motion = history(run_key)
+            # Background workflow steps strictly isolate to background=1 session(s) and never pollute interactive chat.
+            self.assertEqual(history(run_key), [])
+            self.assertEqual(history(rid), [])
+            bg_sessions = [
+                s for s in self.s.harness_store.list_sessions(
+                    include_background=True, target_kind="workflow_run", target_id=rid,
+                )
+                if s["background"]
+            ]
+            self.assertEqual(len(bg_sessions), 1)
+            bg_key = bg_sessions[0]["key"]
+            board, motion = history(bg_key)
             self.assertIn('"scenes"', board["instructions"])
             self.assertEqual(json.loads(board["answer"])["scenes"][0]["keyframe_prompt"], "空舞台的全景")
             self.assertEqual(run["step_states"]["motion"]["output"]["items"][0]["video_prompt"], motion["answer"])
-            self.assertEqual(history(rid), [])
-            self.assertEqual(len(host.session_history[run_key]), 4)
+            self.assertEqual(len(host.session_history[bg_key]), 4)
+            # Reject hijacking a workflow_run session from image /api/prompt.
             self.req("POST", "/api/prompt", json={**body, "conversation_key": run_key}, expected=400)
 
     def test_timeline_keeps_polling_until_the_shot_proposal_is_saved(self):
@@ -551,7 +565,11 @@ class WebTests(unittest.TestCase):
         self.s.workflows.update_step_output(rid, "script", {"scenes": [
             {"keyframe_prompt": "Wide stage"}, {"keyframe_prompt": "Close-up"},
         ]})
-        path = f"/api/workflows/agent/conversations/{rid}/timeline"
+        sess = self.req("POST", "/api/workflows/agent/sessions", json={
+            "target": {"kind": "workflow_run", "run_id": rid},
+        }).json()
+        skey = sess["key"]
+        path = f"/api/workflows/agent/conversations/{skey}/timeline"
         rewrite = f"/api/workflows/runs/{rid}/steps/script/shots/rewrite"
         saving, release = threading.Event(), threading.Event()
         save = self.s.harness_store.save_proposal
@@ -564,7 +582,7 @@ class WebTests(unittest.TestCase):
 
         with stateful_model(self.root, runtime=self.s, url=self.url), ThreadPoolExecutor() as pool, \
              patch.object(self.s.harness_store, "save_proposal", side_effect=delayed_save):
-            future = pool.submit(self.req, "POST", rewrite, json={"instruction": "Warmer light"})
+            future = pool.submit(self.req, "POST", rewrite, json={"instruction": "Warmer light", "conversation_key": skey})
             try:
                 self.assertTrue(saving.wait(3))
                 timeline = self.req("GET", path).json()
@@ -654,7 +672,11 @@ class WebTests(unittest.TestCase):
             )
 
             self.req("DELETE", "/api/workflows/runs/" + run_id)
-            self.assertEqual(self.req("GET", "/api/workflows/agent/conversations/"+run_id).json()["exchanges"], [])
+            # Deleting a run detaches interactive sessions to target=none while preserving full conversation history.
+            self.assertEqual(self.s.harness_store.get_session(run_id)["target"], {"kind": "none"})
+            self.assertEqual(len(self.req("GET", "/api/workflows/agent/conversations/" + run_id).json()["exchanges"]), 3)
+            self.req("DELETE", "/api/workflows/agent/conversations/" + run_id)
+            self.assertEqual(self.req("GET", "/api/workflows/agent/conversations/" + run_id).json()["exchanges"], [])
             # Deleting the run also disposed and removed the native dsh session so reusing the draft key starts fresh.
             self.assertEqual(result(turn("after delete"), "new")["topic"], "模板草稿")
             resumed = result(turn("after delete", run=other), "reused")
@@ -682,7 +704,7 @@ class WebTests(unittest.TestCase):
                 result = self.assert_error_envelope(self.req("POST", path, json=payload, expected=status), code)
                 self.assertEqual(result["details"], details)
         self.assertEqual(self.req("POST", prefix + "/turn", json={}, expected=400).json()["details"]["fields"],
-                         ["message", "workflow"])
+                         ["message"])
         self.assert_error_envelope(self.req("GET", prefix + "/dsh", auth=False, expected=401), "unauthorized")
         dsh_info = self.req("GET", prefix + "/dsh").json()
         self.assertEqual((dsh_info["enabled"], dsh_info["running"], dsh_info["preset"]), (False, False, ""))
@@ -826,14 +848,19 @@ class WebTests(unittest.TestCase):
             self.assertEqual(cmd_events[-1]["type"], "done")
             self.assertEqual(backend.commands[-1], {"name": "h3-prompt-writing", "args": "雨夜街口", "source": "skill:colabreel"})
 
-            sessions_resp = self.req("GET", prefix + "/sessions?scope=" + run["id"]).json()
-            self.assertEqual(len(sessions_resp["sessions"]), 1)
-            self.assertTrue(sessions_resp["sessions"][0]["active"])
+            # Global sessions listing returns both the workflow session and the /api/prompt image session.
+            def _tgt(obj):
+                return {k: v for k, v in (obj.get("target") or {}).items() if v is not None}
+
+            sessions_resp = self.req("GET", prefix + "/sessions").json()
+            self.assertEqual(len(sessions_resp["sessions"]), 2)
+            self.assertTrue(any(item["key"] == run["id"] and _tgt(item) == {"kind": "workflow_run", "run_id": run["id"]} for item in sessions_resp["sessions"]))
             created_sess = self.req("POST", prefix + "/sessions", json={
-                "scope": run["id"], "workspace": "workflow", "run_id": run["id"], "title": "新分支",
+                "target": {"kind": "workflow_run", "run_id": run["id"]}, "title": "新分支",
             }).json()
             self.assertTrue(created_sess["key"].startswith("as_"))
-            self.assertTrue(created_sess["active"])
+            self.assertFalse(created_sess["active"])
+            self.assertEqual(_tgt(created_sess), {"kind": "workflow_run", "run_id": run["id"]})
             extra_events = self.turn_sse({
                 "message": "secondary session check", "workflow": run["workflow"], "run_id": run["id"],
                 "topic": run["topic"], "conversation_key": created_sess["key"],
@@ -841,26 +868,29 @@ class WebTests(unittest.TestCase):
             self.assertEqual(extra_events[-1]["type"], "done", extra_events)
 
             draft_hex = uuid.uuid4().hex
-            draft_scope = f"wr_{draft_hex}"
+            draft_id = f"wr_{draft_hex}"
             draft_sess = self.req("POST", prefix + "/sessions", json={
-                "scope": draft_scope, "workspace": "workflow", "title": "草稿会话",
+                "target": {"kind": "workflow_draft", "draft_id": draft_id}, "title": "草稿会话",
             }).json()
             self.assertIsNone(draft_sess["run_id"])
+            self.assertEqual(_tgt(draft_sess), {"kind": "workflow_draft", "draft_id": draft_id})
             self.req("POST", "/api/workflows/runs", json={"request_id": draft_hex, "workflow": run["workflow"]}, expected=201)
-            saved_sessions = self.req("GET", prefix + "/sessions?scope=" + draft_scope).json()["sessions"]
-            self.assertEqual(saved_sessions[0]["run_id"], draft_scope)
+            promoted = next(item for item in self.req("GET", prefix + "/sessions").json()["sessions"] if item["key"] == draft_sess["key"])
+            self.assertEqual(promoted["run_id"], draft_id)
+            self.assertEqual(_tgt(promoted), {"kind": "workflow_run", "run_id": draft_id})
 
-            reactivated = self.req("POST", prefix + "/sessions/" + run["id"] + "/activate", json={}).json()
-            self.assertTrue(reactivated["active"])
+            # Legacy /activate endpoint is permanently removed.
+            self.req("POST", prefix + "/sessions/" + run["id"] + "/activate", json={}, expected=404)
             deleted = self.req("DELETE", prefix + "/conversations/" + run["id"]).json()
             self.assertTrue(deleted["deleted"])
-            self.assertEqual(deleted["next_active"]["key"], created_sess["key"])
-            self.assertTrue(deleted["next_active"]["active"])
-            sessions_path = prefix + "/sessions?scope=" + run["id"]
-            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [deleted["next_active"]])
+            self.assertIsNotNone(deleted["next_active"])
+            remaining_keys = [item["key"] for item in self.req("GET", prefix + "/sessions").json()["sessions"]]
+            self.assertNotIn(run["id"], remaining_keys)
+            self.assertIn(created_sess["key"], remaining_keys)
             last = self.req("DELETE", prefix + "/conversations/" + created_sess["key"]).json()
-            self.assertIsNone(last["next_active"])
-            self.assertEqual(self.req("GET", sessions_path).json()["sessions"], [])
+            self.assertTrue(last["deleted"])
+            remaining_after = [item["key"] for item in self.req("GET", prefix + "/sessions").json()["sessions"]]
+            self.assertNotIn(created_sess["key"], remaining_after)
 
             old_tok = dsh_status["bridge_token"]
             rotated = self.req("POST", prefix + "/dsh/token/rotate", json={}).json()
@@ -1905,16 +1935,16 @@ class WebTests(unittest.TestCase):
     def test_3a_p1_05_prompt_api_reserves_scope_before_selection_and_blocks_concurrent_delete(self):
         from draw_studio.generation import prompt_service
 
-        scope = "cr_" + "a" * 32
-        self.s.harness_store.prompt_session(scope, "image", None)
+        sess_key = self.s.harness_store.prompt_session("image", None)
+        self.assertTrue(sess_key.startswith("as_"))
 
-        # 1. Pause model resolution AFTER /api/prompt selected cr_* -> DELETE must return 409 session_busy!
+        # 1. Pause model resolution AFTER /api/prompt reserved sess_key -> DELETE must return 409 session_busy!
         orig_resolve = prompt_service.resolve_llm_target
         delete_status: list[int] = []
         delete_code: list[str] = []
 
         def pause_during_model_resolve(*args, **kwargs):
-            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{scope}", expected=409)
+            resp = self.req("DELETE", f"/api/workflows/agent/conversations/{sess_key}", expected=409)
             delete_status.append(resp.status_code)
             delete_code.append(resp.json()["code"])
             return orig_resolve(*args, **kwargs)
@@ -1924,15 +1954,15 @@ class WebTests(unittest.TestCase):
              patch.object(self.s.dsh, "status", return_value=host), \
              patch.object(self.s.dsh, "run_turn", return_value="detailed prompt"), \
              patch.object(prompt_service, "resolve_llm_target", side_effect=pause_during_model_resolve):
-            res = self.req("POST", "/api/prompt", json={"text": "日落海港", "composer_scope": scope}, expected=200)
+            res = self.req("POST", "/api/prompt", json={"text": "日落海港", "conversation_key": sess_key}, expected=200)
             self.assertEqual(res.json()["prompt"], "detailed prompt")
 
         self.assertEqual(delete_status, [409])
         self.assertEqual(delete_code, ["session_busy"])
-        self.assertIsNotNone(self.s.harness_store.get_session(scope))
+        self.assertIsNotNone(self.s.harness_store.get_session(sess_key))
 
-        # 2. When active session is an as_* sub-session under cr_*, /api/prompt also reserves the selected as_* key.
-        sub = self.s.harness_store.create_session(scope=scope, workspace="image", title="sub", activate=True)
+        # 2. When /api/prompt omits conversation_key and auto-selects newest idle image session, it reserves that as_* key too.
+        sub = self.s.harness_store.create_session(target_kind="image", title="sub")
         sub_key = sub["key"]
         sub_delete_codes: list[str] = []
 
@@ -1945,17 +1975,17 @@ class WebTests(unittest.TestCase):
              patch.object(self.s.dsh, "status", return_value=host), \
              patch.object(self.s.dsh, "run_turn", return_value="sub prompt"), \
              patch.object(prompt_service, "resolve_llm_target", side_effect=pause_for_sub_delete):
-            res = self.req("POST", "/api/prompt", json={"text": "雪夜灯火", "composer_scope": scope}, expected=200)
+            res = self.req("POST", "/api/prompt", json={"text": "雪夜灯火"}, expected=200)
             self.assertEqual(res.json()["prompt"], "sub prompt")
         self.assertEqual(sub_delete_codes, ["session_busy"])
 
-        # 3. While DELETE holds deletion_guard(scope), /api/prompt fails closed with 409 session_busy BEFORE prompt_session.
-        scope2 = "cr_" + "b" * 32
-        with self.s.harness_sessions.deletion_guard((scope2,)):
+        # 3. While DELETE holds deletion_guard(key2), /api/prompt with conversation_key=key2 fails closed BEFORE prompt_session.
+        key2 = "as_" + "b" * 32
+        with self.s.harness_sessions.deletion_guard((key2,)):
             with patch.object(self.s.harness_store, "prompt_session", side_effect=AssertionError("must not select during delete")):
-                resp = self.req("POST", "/api/prompt", json={"text": "海雾", "composer_scope": scope2}, expected=409)
+                resp = self.req("POST", "/api/prompt", json={"text": "海雾", "conversation_key": key2}, expected=409)
                 self.assert_error_envelope(resp, "session_busy")
-        self.assertIsNone(self.s.harness_store.get_session(scope2))
+        self.assertIsNone(self.s.harness_store.get_session(key2))
 
 
 if __name__ == "__main__":

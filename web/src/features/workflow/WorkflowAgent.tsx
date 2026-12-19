@@ -3,7 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { ApiError } from '../../api/client'
-import type { ChatImageRef, SavedAgentExchange } from '../../api/types'
+import type { AgentRunRequest } from '../../api/types'
 import { clamp } from '../../lib/util'
 import { useStore } from '../../store/store'
 import { fade, instant, quick, spring, springSmall } from '../../ui/motion'
@@ -17,13 +17,16 @@ import { AgentConversation } from './agent/AgentConversation'
 import { AgentHeader } from './agent/AgentHeader'
 import { agentReducer, INITIAL_AGENT_STATE } from './agent/agentReducer'
 import {
-  isPendingRunActionVisible, selectBusy, selectCarriedRows, selectEmptyHeading, selectOperationLayout,
+  isPendingRunActionVisible, selectBusy, selectEmptyHeading, selectOperationLayout,
   selectStopping, selectSuggestions,
 } from './agent/agentSelectors'
 import {
   captureEditorToken, editorTokenKey, sceneCountLabel, unwrapAppliedEditor,
   type AgentBinding, type AgentTab, type DetachedTurn, type Exchange,
 } from './agent/agentTypes'
+import {
+  deriveStageTarget, doesExchangeTargetMatchStage, normalizeSessionTarget, resolveEffectiveTurnTarget,
+} from './agent/sessionTarget'
 import { useAgentCommands } from './agent/useAgentCommands'
 import { useAgentDock } from './agent/useAgentDock'
 import { useAgentHost } from './agent/useAgentHost'
@@ -32,6 +35,7 @@ import { useAgentScroll } from './agent/useAgentScroll'
 import { useAgentSessionActions, useAgentSessionScope } from './agent/useAgentSessionController'
 import { useAgentTimeline } from './agent/useAgentTimeline'
 import { useAgentTurn } from './agent/useAgentTurn'
+import './workbench.css'
 
 export type { AgentBinding } from './agent/agentTypes'
 
@@ -42,7 +46,6 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const reduce = useReducedMotion()
   const toast = useStore(s => s.toast)
   const chat = C.agent
-  const scopeKey = binding.runId || binding.composerScope || (binding.draftId ? 'wr_' + binding.draftId : '')
   const titleId = useId(), drawerId = useId()
 
   const [state, dispatch] = useReducer(agentReducer, INITIAL_AGENT_STATE)
@@ -64,59 +67,65 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   const handledRemoteEditors = useRef(new Set<string>())
   const turnHandoffsRef = useRef(new Map<string, DetachedTurn>())
   const onTurnSettledRef = useRef<((turnId: string) => void) | null>(null)
+  const onSessionDeletedRef = useRef<((key: string, nextActive: import('../../api/types').AgentSession | null) => void) | null>(null)
+  const onMaterializedDraftRef = useRef<((sessionKey: string, draftId: string) => void) | null>(null)
 
   const dismissPopovers = useCallback(() => { setSlashOpen(false); setModelOpen(false) }, [])
   const host = useAgentHost(open, tab)
   const busy = selectBusy(state)
   const stopping = selectStopping(state)
 
-  const scope = useAgentSessionScope(scopeKey, host.connected, binding.workspace)
+  const scope = useAgentSessionScope()
   const chatImages = useChatImages(scope.activeKey)
 
-  const shownRef = useRef({ open, tab, drawerOpen: scope.drawerOpen, preview: !!scope.preview })
-  shownRef.current = { open, tab, drawerOpen: scope.drawerOpen, preview: !!scope.preview }
-
-  const conversationReady = !!scope.preview || !scopeKey || !scope.activeKey
-    || scope.scopeResolveError
-    || state.conversationLoadedKey === scope.activeKey || state.exchanges.length > 0
-
-  const carriedRows = useMemo(() => selectCarriedRows({
-    preview: scope.preview, activeKey: scope.activeKey, scopeKey, resolvedScope: scope.resolvedScope,
-    carriedChat: binding.carriedChat, exchanges: state.exchanges,
-  }), [binding.carriedChat, scopeKey, scope.activeKey, scope.preview, scope.resolvedScope, state.exchanges])
-  const baseExchanges = useMemo(
-    () => (scope.preview ? scope.preview.exchanges : [...carriedRows, ...state.exchanges]),
-    [carriedRows, scope.preview, state.exchanges],
+  const stageTarget = useMemo(
+    () => deriveStageTarget(binding),
+    [binding.draftId, binding.runId, binding.workspace],
   )
+  const { target: effectiveTarget, stageMatches } = useMemo(
+    () => resolveEffectiveTurnTarget({ sessionTarget: scope.activeSessionTarget, stageTarget }),
+    [scope.activeSessionTarget, stageTarget],
+  )
+
+  const shownRef = useRef({ open, tab, drawerOpen: scope.drawerOpen })
+  shownRef.current = { open, tab, drawerOpen: scope.drawerOpen }
+
+  const conversationReady = !scope.activeKey
+    || scope.sessionLoadError
+    || state.conversationLoadedKey === scope.activeKey
+    || state.exchanges.length > 0
+
   const activeToken = editorTokenKey(captureEditorToken(binding))
-  const activePendingAction = binding.pendingAction ?? binding.carriedChat?.pendingAction ?? null
+  const activePendingAction = stageMatches ? (binding.pendingAction ?? null) : null
   const pendingActionVisible = isPendingRunActionVisible({
-    preview: scope.preview,
     pendingAction: activePendingAction,
     binding,
   })
   const pendingToken = pendingActionVisible ? activeToken : ''
   const displayExchanges = useMemo(() => {
-    if (!pendingActionVisible || !activePendingAction) return baseExchanges
+    if (!pendingActionVisible || !activePendingAction) return state.exchanges
     let changed = false
-    const next = baseExchanges.map(row => {
+    const next = state.exchanges.map(row => {
       if (row.id !== activePendingAction.exchangeId || row.action) return row
       changed = true
       return { ...row, action: activePendingAction.action, editorToken: pendingToken }
     })
-    return changed ? next : baseExchanges
-  }, [activePendingAction, baseExchanges, pendingActionVisible, pendingToken])
-  const carriedIdSet = useMemo(() => new Set(carriedRows.map(row => row.id)), [carriedRows])
+    return changed ? next : state.exchanges
+  }, [activePendingAction, pendingActionVisible, pendingToken, state.exchanges])
 
   const ops = useAgentOperations({
-    activeKey: scope.activeKey, scopeKey, resolvedScope: scope.resolvedScope,
-    open, preview: scope.preview, conversationReady, displayExchanges, shownRef,
+    activeKey: scope.activeKey,
+    sessionReady: scope.sessionReady,
+    open,
+    conversationReady,
+    displayExchanges,
+    shownRef,
   })
 
   const scroll = useAgentScroll({
-    open, tab, drawerOpen: scope.drawerOpen, activeKey: scope.activeKey, preview: scope.preview,
+    open, tab, drawerOpen: scope.drawerOpen, activeKey: scope.activeKey,
     connected: host.connected, conversationReady, reduce, exchanges: state.exchanges, operations: ops.operations,
-    helpNote: scope.helpNote, carriedChat: binding.carriedChat, composerRef,
+    helpNote: scope.helpNote, composerRef,
     onRead: useCallback(() => setUnread(false), []),
   })
 
@@ -127,35 +136,65 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     onDismissPopovers: dismissPopovers,
   })
 
-  const scopeReady = !scopeKey || scope.resolvedScope === scopeKey
-  const scopeReadyRef = useRef(scopeReady)
-  scopeReadyRef.current = scopeReady
-
   const handleTurnSettled = useCallback((turnId: string) => {
     onTurnSettledRef.current?.(turnId)
   }, [])
 
+  const handleSessionDeleted = useCallback((key: string, nextActive: import('../../api/types').AgentSession | null) => {
+    onSessionDeletedRef.current?.(key, nextActive)
+  }, [])
+
   const timeline = useAgentTimeline({
-    scopeKey, activeKey: scope.activeKey, activeKeyRef: scope.activeKeyRef,
-    resolvedScope: scope.resolvedScope, open,
-    latestBinding, stateRef, dispatch, operationRef: ops.operationRef,
-    turnHandoffsRef, rememberOperations: ops.rememberOperations,
-    shownRef, handledRemoteEditors, setOpen, setTab,
-    setPreview: scope.setPreview, setDrawerOpen: scope.setDrawerOpen, setUnread,
-    triggerOpsSync: ops.triggerSync, upsertSession: scope.sessionsHook.upsertSession,
+    activeKey: scope.activeKey,
+    activeKeyRef: scope.activeKeyRef,
+    sessionReady: scope.sessionReady,
+    sessionReadyRef: scope.sessionReadyRef,
+    activeSessionTargetRef: scope.activeSessionTargetRef,
+    activeSessionMessageCountRef: scope.activeSessionMessageCountRef,
+    open,
+    tab,
+    latestBinding,
+    stateRef,
+    dispatch,
+    operationRef: ops.operationRef,
+    turnHandoffsRef,
+    rememberOperations: ops.rememberOperations,
+    shownRef,
+    handledRemoteEditors,
+    setOpen,
+    setTab,
+    setDrawerOpen: scope.setDrawerOpen,
+    setUnread,
+    triggerOpsSync: ops.triggerSync,
+    onSessionUpdated: scope.applySessionPatch,
+    onSessionDeleted: handleSessionDeleted,
+    onMaterializedDraft: (k, did) => onMaterializedDraftRef.current?.(k, did),
     reloadSessions: scope.sessionsHook.reload,
-    onHostDisconnected: host.notifyHostDisconnected, onPromotedRun: scope.notePromotedRun,
+    onHostDisconnected: host.notifyHostDisconnected,
     onTurnSettled: handleTurnSettled,
   })
 
   const turn = useAgentTurn({
-    scopeKey, activeKeyRef: scope.activeKeyRef, scopeReadyRef,
+    activeKeyRef: scope.activeKeyRef,
+    sessionReadyRef: scope.sessionReadyRef,
     sessionTransitioningRef: scope.sessionTransitioningRef,
-    latestBinding, selected, selectedShot, stateRef, dispatch, busy,
-    preview: scope.preview, setInput,
-    chatImages, prunePinnedBottom: ops.prunePinnedBottom,
-    triggerOpsSync: ops.triggerSync, triggerTimelineSync: timeline.triggerTimelineSync,
-    handledRemoteEditors, turnHandoffsRef, onHostDisconnected: host.notifyHostDisconnected,
+    isSessionRebinding: scope.isSessionRebinding,
+    activeSessionTargetRef: scope.activeSessionTargetRef,
+    ensureSessionKey: scope.ensureSessionKey,
+    latestBinding,
+    selected,
+    selectedShot,
+    stateRef,
+    dispatch,
+    busy,
+    setInput,
+    chatImages,
+    prunePinnedBottom: ops.prunePinnedBottom,
+    triggerOpsSync: ops.triggerSync,
+    triggerTimelineSync: timeline.triggerTimelineSync,
+    handledRemoteEditors,
+    turnHandoffsRef,
+    onHostDisconnected: host.notifyHostDisconnected,
   })
   onTurnSettledRef.current = turn.clearStopForTurn
 
@@ -165,19 +204,37 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
   )
 
   const sessionActions = useAgentSessionActions({
-    scope, scopeKey, binding, open, busy,
-    hasActiveTurn, abortLocalTurn: turn.abortLocalTurn, stop: turn.stop,
-    dispatch, input, setInput, clearImages: chatImages.clear,
-    resetOperations: ops.resetOperations, resetTimelineCursor: timeline.resetTimelineCursor,
-    triggerTimelineSync: timeline.triggerTimelineSync, requestImmediateScroll: scroll.requestImmediateScroll,
-    handledRemoteEditors, turnHandoffsRef, setTab, onDismissPopovers: dismissPopovers,
+    scope,
+    latestBinding,
+    stateRef,
+    open,
+    busy,
+    hasActiveTurn,
+    detachLocalTurn: turn.detachLocalTurn,
+    stop: turn.stop,
+    dispatch,
+    input,
+    setInput,
+    clearImages: chatImages.clear,
+    resetOperations: ops.resetOperations,
+    resetTimelineCursor: timeline.resetTimelineCursor,
+    requestImmediateScroll: scroll.requestImmediateScroll,
+    handledRemoteEditors,
+    turnHandoffsRef,
+    setTab,
+    onDismissPopovers: dismissPopovers,
   })
+  onSessionDeletedRef.current = sessionActions.handleRemoteSessionDeleted
+  onMaterializedDraftRef.current = sessionActions.handleMaterializedDraft
 
   const session = { ...scope, ...sessionActions }
+  const isRebindingActive = scope.rebindingKeys.has(scope.activeKey)
 
   useEffect(() => {
     stashedSlashDraftRef.current = null
-  }, [scope.activeKey])
+    setUnread(false)
+    dismissPopovers()
+  }, [dismissPopovers, scope.activeKey])
 
   const selectTab = useCallback((next: AgentTab) => {
     scope.setDrawerOpen(false)
@@ -197,23 +254,16 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     setTab(next)
   }, [dismissPopovers, scope.setDrawerOpen, tab])
 
-  const openRunWithChat = useCallback((runId: string) => {
-    const cur = latestBinding.current
-    if (cur.runId || cur.workspace) {
-      cur.openRun(runId)
-      return
-    }
-    const handoffRows: SavedAgentExchange[] = displayExchanges.map(row => ({
-      ...row,
-      state: row.state === 'stale' ? 'done' as const : row.state,
-      attachments: row.attachments?.filter((img): img is ChatImageRef => 'id' in img),
-    }))
-    cur.openRun(runId, { fromKey: scope.activeKeyRef.current, exchanges: handoffRows })
-  }, [displayExchanges, scope.activeKeyRef])
-
   const handleApplyRecoveredEditor = useCallback(async (item: Exchange, forceOverwrite = false) => {
     if (!item.editor) return
     const current = latestBinding.current
+    const liveStage = deriveStageTarget(current)
+    const itemTarget = normalizeSessionTarget(item.target ?? scope.activeSessionTargetRef.current)
+    if (!doesExchangeTargetMatchStage({ exchangeTarget: item.target, sessionTarget: scope.activeSessionTargetRef.current, stageTarget: liveStage })) {
+      toast(chat.context.mismatchAction, 'err')
+      if (itemTarget.kind !== 'none') sessionActions.handleGoToTarget(itemTarget)
+      return
+    }
     const before = current.editor
     try {
       const { editor } = unwrapAppliedEditor(
@@ -227,33 +277,64 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
     } catch (err) {
       if (err instanceof ApiError && err.code === 'revision_conflict') {
         dispatch({ type: 'AMEND_EXCHANGE', id: item.id, patch: { editor_conflict: true, staleDismissed: false } })
-        void current.refresh?.().catch(() => {})
+        if (current.runId && itemTarget.kind === 'workflow_run' && current.runId === itemTarget.run_id) {
+          void current.refresh?.().catch(() => {})
+        }
       }
       toast(errorCopy(err instanceof ApiError ? err.code : undefined).text, 'err')
     }
-  }, [chat.applied.workflow, toast])
+  }, [chat.applied.workflow, chat.context.mismatchAction, scope.activeSessionTargetRef, sessionActions, toast])
 
-  const fill = useCallback((text: string, opts?: { force?: boolean }) => {
-    if (latestBinding.current.locked || (scope.preview && !opts?.force)) return
+  const handleRunAction = useCallback((action: AgentRunRequest, item: Exchange) => {
+    const current = latestBinding.current
+    const liveStage = deriveStageTarget(current)
+    const itemTarget = normalizeSessionTarget(item.target ?? scope.activeSessionTargetRef.current)
+    if (!doesExchangeTargetMatchStage({ exchangeTarget: item.target, sessionTarget: scope.activeSessionTargetRef.current, stageTarget: liveStage })) {
+      if (itemTarget.kind !== 'none') sessionActions.handleGoToTarget(itemTarget)
+      return
+    }
+    current.consumePendingAction?.()
+    current.run(action)
+  }, [scope.activeSessionTargetRef, sessionActions])
+
+  const handleBeforeWrite = useCallback((runId?: string) => {
+    const current = latestBinding.current
+    if (runId && current.runId !== runId) return Promise.resolve(true)
+    return current.beforeSend?.() ?? Promise.resolve(true)
+  }, [])
+
+  const handleShotUpdate = useCallback((update: import('../../api/types').RunShotUpdate, output?: Record<string, unknown>) => {
+    const current = latestBinding.current
+    if (current.runId !== update.run_id) return
+    current.onShotUpdate?.(update, output)
+  }, [])
+
+  const fill = useCallback((text: string) => {
+    const stageLocked = stageMatches && !!latestBinding.current.locked
+    if (stageLocked) return
     setInput(text)
     requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }))
-  }, [scope.preview])
+  }, [stageMatches])
 
   const { commands, handleCommand, handleErrorAction } = useAgentCommands({
-    dsh: host.dsh, busy, scopeReady: scopeReady && !scope.sessionTransitioning, setInput, fill, restoreImages: chatImages.restore, send: turn.send, stop: turn.stop,
+    dsh: host.dsh, busy, sessionReady: scope.sessionReady && !scope.sessionTransitioning && !isRebindingActive,
+    setInput, fill, restoreImages: chatImages.restore, send: turn.send, stop: turn.stop,
     selectTab, setDrawerOpen: scope.setDrawerOpen, setPending: scope.setPending,
     setClearConfirm: scope.setClearConfirm, setHelpNote: scope.setHelpNote,
     setSlashOpen, setModelOpen, setModelQuery, requestImmediateScroll: scroll.requestImmediateScroll,
-    onNewSession: sessionActions.handleNewSessionClick, onOpenHostSettings: host.openHostSettings, onOpenRun: binding.openRun,
+    onNewSession: sessionActions.handleNewSessionClick, onOpenHostSettings: host.openHostSettings,
+    onOpenRun: binding.openRun,
   })
 
-  const step = binding.editor.workflow.steps.find(item => item.id === selected)
-  const locked = !!binding.locked
-  const displayOperations = scope.preview ? scope.preview.operations : ops.operations
+  const step = stageMatches ? binding.editor.workflow.steps.find(item => item.id === selected) : undefined
+  const locked = stageMatches && !!binding.locked
+  const effectiveWorkspace = effectiveTarget.kind === 'image' || effectiveTarget.kind === 'video'
+    ? effectiveTarget.kind
+    : undefined
   const opLayout = useMemo(() => selectOperationLayout({
-    preview: scope.preview, conversationReady, displayExchanges, displayOperations,
+    conversationReady, displayExchanges, displayOperations: ops.operations,
     pinnedBottomIds: ops.pinnedBottomIds,
-  }), [conversationReady, displayExchanges, displayOperations, ops.pinnedBottomIds, scope.preview])
+  }), [conversationReady, displayExchanges, ops.operations, ops.pinnedBottomIds])
   const panelTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
 
   function handlePanelKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -269,14 +350,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
         requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true }))
         return
       }
-      if (session.preview) { session.setPreview(null); return }
       dock.closePanel()
       return
     }
     if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const target = event.target as Element | null
       if (target?.matches('input, textarea, select')) return
-      if (locked || session.preview || !host.connected || tab !== 'chat' || session.drawerOpen) return
+      if (locked || !host.connected || tab !== 'chat' || session.drawerOpen) return
       event.preventDefault()
       if (!input) setInput('/')
       setModelOpen(false)
@@ -335,7 +415,7 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
 
           <AgentHeader
             titleId={titleId} drawerId={drawerId} tab={tab} dock={dock.dock} sheetTop={dock.sheetTop}
-            drawerOpen={session.drawerOpen} sessionBusy={session.sessionTransitioning || !scopeReady}
+            drawerOpen={session.drawerOpen} sessionBusy={session.sessionTransitioning || !session.sessionReady}
             historyBtnRef={historyBtnRef} onSelectTab={selectTab}
             onToggleDrawer={() => { dismissPopovers(); session.setDrawerOpen(v => !v) }}
             onNewSession={session.handleNewSessionClick} onMoveAside={dock.moveAside}
@@ -346,11 +426,11 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
           <SessionHistoryDrawer
             id={drawerId} open={session.drawerOpen}
             backLabel={tab === 'settings' ? chat.session.backToSettings : chat.session.back}
-            scopeKey={scopeKey} activeKey={session.activeKey}
+            stageTarget={stageTarget} activeKey={session.activeKey}
             sessions={session.sessionsHook.sessions} failed={session.sessionsHook.failed} pending={session.pending}
-            onRetry={() => { if (session.scopeResolveError) session.retryResolveScope(); void session.sessionsHook.reload() }}
+            onRetry={() => { if (session.sessionLoadError) session.retryLoadSessions(); void session.sessionsHook.reload() }}
             onClose={() => { session.setDrawerOpen(false); requestAnimationFrame(() => historyBtnRef.current?.focus({ preventScroll: true })) }}
-            onNew={session.handleNewSessionClick} onOpen={s => void session.handleOpenSession(s)}
+            onNew={session.handleNewSessionClick} onOpen={s => session.handleOpenSession(s)}
             onDelete={session.handleDeleteSession} onConfirmPending={session.handleConfirmPending}
             onCancelPending={session.handleCancelPending}
           />
@@ -364,28 +444,32 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 onPatch={host.updateAgentSettings} onRetry={() => void host.retryConnect()}
                 onRetrySettings={() => void host.retrySettings()}
                 onOpenHostSettings={host.openHostSettings}
-                onPickCommand={cmd => { selectTab('chat'); session.setPreview(null); fill(`/${cmd.name} `, { force: true }) }}
+                onPickCommand={cmd => { selectTab('chat'); fill(`/${cmd.name} `) }}
               />
             ) : (
               <AgentConversation
-                binding={binding} step={step} selectedShot={selectedShot} preview={session.preview}
+                binding={binding} stageTarget={stageTarget} activeSession={session.activeSession}
+                sessionTarget={session.activeSessionTarget} step={step} selectedShot={stageMatches ? selectedShot : undefined}
                 activeKey={session.activeKey} activeToken={activeToken}
                 dsh={host.dsh} connected={host.connected}
                 hostHealthySeq={host.hostHealthySeq} hostDisconnectWatermark={host.hostDisconnectWatermark}
                 retryingConnect={host.retryingConnect}
-                autoConfirmEnabled={!!host.agentSettings?.auto_confirm} conversationReady={conversationReady}
-                displayExchanges={displayExchanges} displayOperations={displayOperations} opLayout={opLayout}
-                carriedIdSet={carriedIdSet} emptyHeading={selectEmptyHeading(binding.workspace, step)}
-                choices={selectSuggestions(binding.workspace, step)} helpNote={session.helpNote} commands={commands}
-                commandState={{ busy, locked, connected: host.connected, previewing: !!session.preview, empty: !state.exchanges.length && !ops.operations.length, resolving: !scopeReady || session.sessionTransitioning }}
+                autoConfirmEnabled={!!host.agentSettings?.auto_confirm}
+                rebindingTarget={isRebindingActive}
+                detachedFromRun={scope.detachedKeys.has(scope.activeKey)}
+                conversationReady={conversationReady}
+                displayExchanges={displayExchanges} displayOperations={ops.operations} opLayout={opLayout}
+                emptyHeading={selectEmptyHeading(effectiveWorkspace, step)}
+                choices={selectSuggestions(effectiveWorkspace, step)} helpNote={session.helpNote} commands={commands}
+                commandState={{ busy, locked, connected: host.connected, empty: !state.exchanges.length && !ops.operations.length, resolving: !session.sessionReady || session.sessionTransitioning || isRebindingActive }}
                 locked={locked} busy={busy} stopping={stopping} syncStalled={ops.syncStalled}
                 pending={session.pending} drawerOpen={session.drawerOpen} clearConfirm={session.clearConfirm}
-                scopeResolveError={session.scopeResolveError}
+                sessionLoadError={session.sessionLoadError}
                 composer={{
                   ref: composerRef, value: input, images: chatImages, slashOpen, modelOpen, modelQuery,
-                  disabled: locked || !!session.preview || !host.connected,
-                  submitDisabled: !scopeReady || session.sessionTransitioning,
-                  placeholder: session.preview ? chat.composer.placeholderPreview : !host.connected ? chat.composer.placeholderOffline : step ? chat.composer.placeholderStep : chat.composer.placeholder,
+                  disabled: locked || !host.connected,
+                  submitDisabled: !session.sessionReady || session.sessionTransitioning || isRebindingActive,
+                  placeholder: !host.connected ? chat.composer.placeholderOffline : step ? chat.composer.placeholderStep : chat.composer.placeholder,
                   onChange: setInput, onSubmit: text => void turn.send(text, true, undefined, chatImages.entries.flatMap(e => (e.image ? [e.image] : []))),
                   onCommand: (cmd, args) => void handleCommand(cmd, args), onStop: () => void turn.stop(),
                   onSlashOpenChange: setSlashOpen, onModelOpenChange: setModelOpen,
@@ -399,12 +483,13 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                 actions={{
                   onClearSelection: clearSelection, onOpenSettingsTab: () => selectTab('settings'),
                   onOpenHostSettings: host.openHostSettings,
-                  onRetryConnect: () => { if (session.scopeResolveError) session.retryResolveScope(); void host.retryConnect() },
-                  onRetryResolveScope: session.retryResolveScope,
-                  onExitPreview: () => session.setPreview(null), onOpenAndContinue: s => void session.handleOpenAndContinue(s),
+                  onRetryConnect: () => { if (session.sessionLoadError) session.retryLoadSessions(); void host.retryConnect() },
+                  onRetryLoadSessions: session.retryLoadSessions,
+                  onGoToTarget: session.handleGoToTarget,
+                  onRebindToCurrentPage: () => void session.handleRebindToCurrentPage(),
                   onFillSuggestion: fill, onCloseHelpNote: () => session.setHelpNote(false),
-                  onBeforeWrite: () => latestBinding.current.beforeSend?.() ?? Promise.resolve(true),
-                  onShotUpdate: (u, out) => latestBinding.current.onShotUpdate?.(u, out),
+                  onBeforeWrite: handleBeforeWrite,
+                  onShotUpdate: handleShotUpdate,
                   onUpdateProposal: proposal => dispatch({ type: 'UPDATE_PROPOSAL', proposal }),
                   onDismissProposal: (exchangeId, proposalId) => dispatch({ type: 'DISMISS_PROPOSAL', exchangeId, proposalId }),
                   onUpdateOperation: next => ops.rememberOperations([next]), onRefreshOperations: ops.triggerSync,
@@ -412,8 +497,8 @@ export function WorkflowAgent({ binding, selected, selectedShot, clearSelection,
                   onResend: (text, imgs, cmd) => void turn.send(text, false, cmd, imgs),
                   onErrorAction: handleErrorAction,
                   onApplyRecoveredEditor: handleApplyRecoveredEditor,
-                  onRunAction: req => { binding.consumePendingAction?.(); binding.run(req) },
-                  onOpenRun: openRunWithChat,
+                  onRunAction: handleRunAction,
+                  onOpenRun: binding.openRun,
                   onCancelPending: session.handleCancelPending, onConfirmPending: session.handleConfirmPending,
                   onCancelClear: () => session.setClearConfirm(false), onConfirmClear: () => void session.executeClearSession(),
                 }}

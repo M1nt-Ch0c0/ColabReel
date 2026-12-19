@@ -10,9 +10,9 @@ import type { AgentTab, Exchange } from './agentTypes'
 interface UseAgentCommandsArgs {
   dsh: DshStatus | null
   busy: boolean
-  scopeReady: boolean
+  sessionReady: boolean
   setInput: Dispatch<SetStateAction<string>>
-  fill: (text: string, opts?: { force?: boolean }) => void
+  fill: (text: string) => void
   restoreImages: (images: ChatImage[]) => void
   send: (text: string, consumeDraft?: boolean | 'slash', command?: AgentCommandCall, images?: ChatImage[]) => Promise<void>
   stop: () => Promise<void>
@@ -48,7 +48,7 @@ function inferCommandCall(text: string, commands: readonly SlashCommand[]): Agen
 }
 
 export function useAgentCommands({
-  dsh, busy, scopeReady, setInput, fill, restoreImages, send, stop, selectTab,
+  dsh, busy, sessionReady, setInput, fill, restoreImages, send, stop, selectTab,
   setDrawerOpen, setPending, setClearConfirm, setHelpNote, setSlashOpen,
   setModelOpen, setModelQuery, requestImmediateScroll, onNewSession,
   onOpenHostSettings, onOpenRun,
@@ -62,12 +62,12 @@ export function useAgentCommands({
     if (cmd.source === 'app') {
       switch (cmd.name) {
         case 'new':
-          if (!scopeReady) return
+          if (!sessionReady) return
           clearSlashInput()
           onNewSession()
           return
         case 'clear':
-          if (!scopeReady) return
+          if (!sessionReady) return
           clearSlashInput()
           if (busy) setPending({ kind: 'clear' })
           else setClearConfirm(true)
@@ -105,7 +105,7 @@ export function useAgentCommands({
           selectTab('settings')
           return
         case 'stop':
-          if (!scopeReady) return
+          if (!sessionReady) return
           clearSlashInput()
           void stop()
           return
@@ -116,7 +116,7 @@ export function useAgentCommands({
           return
       }
     }
-    if (!scopeReady) return
+    if (!sessionReady) return
     const rawText = args.trim() ? `/${cmd.name} ${args.trim()}` : `/${cmd.name}`
     void send(rawText, 'slash', {
       name: cmd.name,
@@ -124,21 +124,21 @@ export function useAgentCommands({
       source: cmd.rawSource ?? cmd.source,
     })
   }, [
-    busy, dsh?.groups, dsh?.routable_providers, onNewSession, requestImmediateScroll, scopeReady,
+    busy, dsh?.groups, dsh?.routable_providers, onNewSession, requestImmediateScroll, sessionReady,
     selectTab, send, setClearConfirm, setDrawerOpen, setHelpNote, setInput, setModelOpen,
     setModelQuery, setPending, stop, toast,
   ])
 
   const handleErrorAction = useCallback((action: ErrorAction, item: Exchange) => {
     if (action === 'newSession') {
-      if (scopeReady) onNewSession()
+      if (sessionReady) onNewSession()
     }
     if (action === 'edit') {
       fill(item.user)
       restoreImages(item.attachments ?? [])
     }
     if (action === 'retry' || action === 'regenerate') {
-      if (!scopeReady) return
+      if (!sessionReady) return
       const resolvedCommand = item.command ?? inferCommandCall(item.user, commands)
       void send(item.user, false, resolvedCommand, item.attachments)
     }
@@ -150,7 +150,7 @@ export function useAgentCommands({
     if (action === 'openModelSettings' || action === 'openHostSettings') onOpenHostSettings()
     if (action === 'openCompute') openSheet('settings')
     if (action === 'openRun' && item.error?.runId) onOpenRun(item.error.runId)
-  }, [commands, fill, onNewSession, onOpenHostSettings, onOpenRun, openSheet, restoreImages, scopeReady, send, setModelOpen, setModelQuery, setSlashOpen])
+  }, [commands, fill, onNewSession, onOpenHostSettings, onOpenRun, openSheet, restoreImages, sessionReady, send, setModelOpen, setModelQuery, setSlashOpen])
 
   return {
     commands,

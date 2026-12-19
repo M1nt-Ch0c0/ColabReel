@@ -622,8 +622,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
         composer = copy.deepcopy(editor_tools.composer)
         composer_patch = copy.deepcopy(editor_tools.composer_patch)
         editor_snap = copy.deepcopy(editor_tools.editor)
+        deleted_run_id = getattr(editor_tools, "deleted_run_id", None)
     refs = runtime.studio.refs_report()
-    compute = {"held_gpus": editor_tools._held_gpu_sessions()} if workspace == "workflow" else {}
+    held_gpus = editor_tools._held_gpu_sessions()
+    target = editor_tools.current_target() if hasattr(editor_tools, "current_target") else {"kind": "none"}
     view = editor_tools._view(run)
     steps = view["workflow"]["steps"]
     selected = next((step for step in steps if step["id"] == selected_id), None)
@@ -634,17 +636,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             merged_composer.pop("comfy", None)
         if "mask_id" in composer_changes and composer_changes["mask_id"] is None:
             merged_composer.pop("has_local_mask", None)
-    return {
-        **compute,
-        "workspace": workspace,
-        "run_id": run_id,
-        "draft_id": editor_tools._resolve_draft_id(),
-        "selected_step": selected_id or None,
-        "selected_shot": selected_shot,
-        "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
-        "revision": editor_revision(run or editor_snap),
-        "agent_settings": creative._agent_settings(runtime),
-        "workflow": {
+    workflow_summary = (
+        None
+        if workspace in ("image", "video") or (deleted_run_id and not steps)
+        else {
             "name": view["workflow"]["name"],
             "description": view["workflow"].get("description", ""),
             "topic": view["topic"],
@@ -653,7 +648,20 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             "step_count": len(steps),
             "steps": [{"id": s["id"], "type": s["type"], "name": s.get("name", ""), "enabled": bool(s.get("enabled", True))} for s in steps],
             "variable_names": sorted((view["workflow"].get("variables") or {}).keys()),
-        },
+        }
+    )
+    payload: dict[str, Any] = {
+        "held_gpus": held_gpus,
+        "target": target,
+        "workspace": workspace,
+        "run_id": run_id,
+        "draft_id": editor_tools._resolve_draft_id(),
+        "selected_step": selected_id or None,
+        "selected_shot": selected_shot,
+        "selected_node": {k: selected.get(k) for k in ("id", "name", "type")} if selected else None,
+        "revision": editor_revision(run or editor_snap),
+        "agent_settings": creative._agent_settings(runtime),
+        "workflow": workflow_summary,
         "composer": merged_composer,
         "references": {
             "image_count": len(refs.get("items", ())),
@@ -662,6 +670,10 @@ def read_context_payload(editor_tools: Any, run: dict | None) -> dict:
             "video": bool(refs.get("video")),
         },
     }
+    if deleted_run_id:
+        payload["deleted_run_id"] = deleted_run_id
+        payload["hint"] = f"原绑定的工作流运行 {deleted_run_id} 已删除，当前会话已解绑目标；可调用 studio_list_runs 查看其他运行或用 studio_create_draft 新建草稿。"
+    return payload
 
 
 def manage_template(editor_tools: Any, args: dict) -> dict:
@@ -680,6 +692,7 @@ def manage_template(editor_tools: Any, args: dict) -> dict:
         return {"deleted": identifier}
     if op != "save":
         raise ValueError("模板操作无效")
+    editor_tools._require_workflow()
     with editor_tools.lock:
         wf = copy.deepcopy(editor_tools.editor["workflow"])
     if "name" in args:
@@ -723,9 +736,13 @@ def _promote_draft_run(
 ) -> dict[str, Any]:
     with editor_tools.lock:
         lease, scope = getattr(editor_tools, "lease", None), editor_tools.scope
-        session_scope, workspace = getattr(editor_tools, "session_scope", None), editor_tools.workspace
+        target_id = getattr(editor_tools, "target_id", None)
+        target_kind = getattr(editor_tools, "target_kind", None)
     sessions = getattr(editor_tools.runtime, "harness_sessions", None)
     can_persist = getattr(sessions, "can_persist", None)
+    is_deleting = getattr(sessions, "is_deleting", None)
+    is_deleted_key = getattr(sessions, "is_deleted_key", None)
+    is_rebinding = getattr(sessions, "is_rebinding", None)
     if lease is not None and callable(can_persist) and not can_persist(lease):
         raise HarnessError("session_busy")
     saved = engine.create_run(create_body)
@@ -735,18 +752,78 @@ def _promote_draft_run(
     store = getattr(editor_tools.runtime, "harness_store", None)
     active_key = raw_key if _is_studio_session_key(raw_key, store) else None
     gate_fn = getattr(sessions, "finalization_gate", None) if active_key else None
-    rebind_fn = getattr(sessions, "rebind_lease_scope", None)
-    with (gate_fn(active_key) if callable(gate_fn) else nullcontext()):
-        if lease is not None and callable(can_persist) and not can_persist(lease):
-            raise HarnessError("session_busy")
-        if lease is not None and callable(rebind_fn) and not rebind_fn(lease, rid):
-            raise HarnessError("session_busy")
-        if store is not None and (active_key or session_scope or old_draft_id):
-            old_scope = session_scope or (f"wr_{old_draft_id}" if old_draft_id else rid)
-            if callable(migrate := getattr(store, "migrate_scope_run_id", None)):
-                migrate(old_scope, rid, active_key=active_key, workspace=workspace)
-            elif callable(bind := getattr(store, "bind_scope_run_id", None)):
-                bind(rid)
+    reserve_run_fn = getattr(sessions, "reserve_run", None)
+    bind_run_fn = getattr(sessions, "bind_lease_target_run", None)
+    bind_active_key_fn = getattr(sessions, "bind_active_lease_target_run", None)
+    clear_draft_fn = getattr(sessions, "clear_draft_context", None)
+    updated_sessions: list[dict[str, Any]] = []
+    try:
+        with (reserve_run_fn(rid) if callable(reserve_run_fn) else nullcontext()), (
+            gate_fn(active_key) if callable(gate_fn) else nullcontext()
+        ):
+            if engine.get_run(rid) is None:
+                raise HarnessError("session_busy")
+            if lease is not None and callable(can_persist) and not can_persist(lease):
+                raise HarnessError("session_busy")
+            if lease is None and active_key:
+                if (
+                    (callable(is_deleting) and is_deleting(active_key))
+                    or (callable(is_deleted_key) and is_deleted_key(active_key))
+                    or (callable(is_rebinding) and is_rebinding(active_key))
+                    or (store is not None and store.is_pending_dsh_forget(active_key))
+                ):
+                    raise HarnessError("session_busy")
+            if lease is not None and callable(bind_run_fn):
+                if not bind_run_fn(lease, rid):
+                    raise HarnessError("session_busy")
+            if store is not None:
+                draft_candidates = [
+                    cand
+                    for cand in (
+                        f"wr_{old_draft_id}" if old_draft_id else None,
+                        target_id if target_kind == "workflow_draft" else None,
+                        rid,
+                    )
+                    if isinstance(cand, str) and cand
+                ]
+                if draft_candidates and callable(getattr(store, "promote_draft_targets", None)):
+                    promoted = store.promote_draft_targets(draft_candidates, rid)
+                    updated_sessions.extend(promoted)
+                    for psess in promoted:
+                        if callable(bind_active_key_fn) and psess["key"] != active_key:
+                            bind_active_key_fn(psess["key"], rid)
+                        if callable(clear_draft_fn):
+                            clear_draft_fn(psess["key"])
+                if active_key:
+                    existing_sess = store.get_session(active_key)
+                    if existing_sess is not None:
+                        upd = store.update_session_target(active_key, "workflow_run", rid)
+                    else:
+                        if lease is None and (
+                            (callable(is_deleting) and is_deleting(active_key))
+                            or (callable(is_deleted_key) and is_deleted_key(active_key))
+                            or store.is_pending_dsh_forget(active_key)
+                        ):
+                            raise HarnessError("session_busy")
+                        wf_title = str((saved.get("workflow") or {}).get("name") or "")[:48]
+                        upd = store.ensure_session(
+                            key=active_key,
+                            scope=active_key,
+                            workspace="workflow",
+                            run_id=rid,
+                            title=wf_title,
+                            target_kind="workflow_run",
+                            target_id=rid,
+                        )
+                    if upd is not None:
+                        updated_sessions = [s for s in updated_sessions if s["key"] != active_key]
+                        updated_sessions.append(upd)
+                    if callable(clear_draft_fn):
+                        clear_draft_fn(active_key)
+    except HarnessError as exc:
+        if exc.code == "not_found":
+            raise HarnessError("session_busy") from exc
+        raise
     new_rev = editor_revision(saved)
     snap = {"topic": saved["topic"], "workflow": copy.deepcopy(saved["workflow"])}
     with editor_tools.lock:
@@ -754,10 +831,21 @@ def _promote_draft_run(
         editor_tools.mark_refresh_library()
         if editor_tools.run_id is None and editor_tools.promoted_run_id is None:
             editor_tools.run_id = editor_tools.promoted_run_id = rid
+            editor_tools.target_kind = "workflow_run"
+            editor_tools.target_id = rid
+            editor_tools.deleted_run_id = None
             editor_tools.editor, editor_tools.original, editor_tools.revision = snap, copy.deepcopy(snap), new_rev
             editor_tools._editor_gen += 1
             editor_tools._persisted_gen = editor_tools._editor_gen
             editor_tools.mark_refresh_run()
+    # Emit SSE session_updated strictly outside all locks.
+    if updated_sessions:
+        from .copilot import _publish_session_updated
+
+        wf_name = str((saved.get("workflow") or {}).get("name") or "").strip() or None
+        run_names = {rid: wf_name}
+        for sess in updated_sessions:
+            _publish_session_updated(editor_tools.runtime, sess["key"], sess, run_names=run_names)
     return saved
 
 
@@ -1053,6 +1141,14 @@ def rewrite_prompt_tool(editor_tools: Any, args: dict) -> dict:
     target = args.get("target", "shots" if workspace == "workflow" else "composer")
     data = {key: value for key, value in args.items() if key not in ("target", "run_id", "step_id")}
     if target == "composer":
+        if composer is None and workspace in ("image", "video"):
+            from .composer_sessions import composer_stage_key, read_composer
+
+            store = getattr(editor_tools.runtime, "harness_store", None)
+            if store is not None:
+                stage_snap = read_composer(store, composer_stage_key(workspace))
+                if isinstance(stage_snap, dict) and stage_snap.get("mode") == workspace:
+                    composer = copy.deepcopy(stage_snap)
         if workspace not in ("image", "video") or composer is None or {"run_id", "step_id"} & args.keys():
             raise invalid_argument("改写创作台提示词需要图片或视频草稿，并省略工作流编号", "target", hint="用 studio_read_context 查看当前草稿")
         staged = composer_patch["changes"] if composer_patch and composer_patch.get("workspace") == workspace else {}

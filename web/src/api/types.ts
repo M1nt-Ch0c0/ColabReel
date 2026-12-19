@@ -149,6 +149,8 @@ export type AgentCommandCall = S['AgentCommandCall']
 export type AgentExchangeOrigin = NonNullable<S['TimelineExchange']['origin']>
 export type AgentTurnAccepted = Omit<S['AgentTurnAccepted'], 'ok'> & { ok: true }
 export type AgentSession = S['AgentSession']
+export type SessionTarget = S['SessionTarget']
+export type SessionSyncResult = S['SessionSyncResult']
 export type CreateSessionBody = S['AgentSessionCreate']
 export type Shot = S['Shot']
 export type ShotEdit = S['ShotEdit']
@@ -367,7 +369,10 @@ export interface AgentRunRequest {
   single_step: boolean
 }
 
-export type AgentTurnBody = Omit<S['AgentTurn'], 'workflow'> & EditorSnapshot
+export type AgentTurnBody = Omit<S['AgentTurn'], 'workflow'> & {
+  workflow?: WfDef | null
+  topic?: string
+}
 
 export type ComposerPatch = {
   workspace: 'image' | 'video'

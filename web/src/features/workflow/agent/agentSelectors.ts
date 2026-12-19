@@ -2,7 +2,7 @@ import type { Operation, WfStep } from '../../../api/types'
 import { AGENT_COPY as C, type Suggestion } from '../agentCopy'
 import { operationNeedsAttention } from '../OperationCard'
 import { exchangeOperationIds } from './agentHistory'
-import { snapshotFingerprint, type AgentBinding, type Exchange, type PendingRunAction, type PreviewState } from './agentTypes'
+import { snapshotFingerprint, type AgentBinding, type Exchange, type PendingRunAction } from './agentTypes'
 import type { AgentConversationState } from './agentReducer'
 
 export function selectActiveSending(state: AgentConversationState): boolean {
@@ -34,30 +34,12 @@ export function selectTrackingDetached(state: AgentConversationState): boolean {
   )
 }
 
-export function selectCarriedRows(params: {
-  preview: PreviewState | null
-  activeKey: string
-  scopeKey: string
-  resolvedScope?: string
-  carriedChat: AgentBinding['carriedChat']
-  exchanges: readonly Exchange[]
-}): Exchange[] {
-  const { preview, activeKey, scopeKey, resolvedScope, carriedChat, exchanges } = params
-  if (preview || !carriedChat?.exchanges.length) return []
-  const provisional = resolvedScope !== undefined && resolvedScope !== scopeKey && activeKey === scopeKey
-  if (activeKey !== carriedChat.fromKey && !provisional) return []
-  return carriedChat.exchanges
-    .filter(c => !c.background && !exchanges.some(row => row.id === c.id))
-    .map(c => ({ ...c, fresh: false }))
-}
-
 export function isPendingRunActionVisible(params: {
-  preview: PreviewState | null
   pendingAction: PendingRunAction | null
   binding: Pick<AgentBinding, 'runId' | 'editor' | 'editorRevision' | 'getRevision' | 'localEditSequence'>
 }): boolean {
-  const { preview, pendingAction, binding } = params
-  if (preview || !pendingAction) return false
+  const { pendingAction, binding } = params
+  if (!pendingAction) return false
   if (binding.runId && pendingAction.editorRevision) {
     const liveRev = binding.getRevision?.() ?? binding.editorRevision
     return liveRev === pendingAction.editorRevision && !binding.localEditSequence
@@ -66,13 +48,12 @@ export function isPendingRunActionVisible(params: {
 }
 
 export function selectOperationLayout(params: {
-  preview: PreviewState | null
   conversationReady: boolean
   displayExchanges: readonly Exchange[]
   displayOperations: readonly Operation[]
   pinnedBottomIds: ReadonlySet<string>
 }) {
-  const { preview, conversationReady, displayExchanges, displayOperations, pinnedBottomIds } = params
+  const { conversationReady, displayExchanges, displayOperations, pinnedBottomIds } = params
   const operationsById = new Map(displayOperations.map(operation => [operation.operation_id, operation]))
   const operationOwners = new Map(
     displayExchanges.flatMap(item => exchangeOperationIds(item).map(id => [id, item.id] as const)),
@@ -81,7 +62,7 @@ export function selectOperationLayout(params: {
     ? displayOperations.filter(op => !operationOwners.has(op.operation_id)).slice().reverse()
     : []
   const isTrailingUnowned = (op: Operation) =>
-    operationNeedsAttention(op) || (!preview && pinnedBottomIds.has(op.operation_id))
+    operationNeedsAttention(op) || pinnedBottomIds.has(op.operation_id)
   const leadingUnownedOperations = unownedOperations.filter(op => !isTrailingUnowned(op))
   const trailingUnownedOperations = unownedOperations.filter(isTrailingUnowned)
   return {

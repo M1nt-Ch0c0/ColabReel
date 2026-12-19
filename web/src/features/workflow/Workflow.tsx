@@ -36,7 +36,7 @@ export function WorkflowWorkspace() {
         onOpen={nav.openTpl}
         openRun={nav.openRun}
       />
-      <div className="wf-main" key={run?.id ?? nav.draft?.id ?? 'start'}>
+      <div className="wf-main" key={run?.id ?? nav.draftId ?? 'start'}>
         {!data || nav.loadingInitialRun ? (
           <div className="empty"><span className="spinner" /></div>
         ) : run ? (
@@ -44,10 +44,8 @@ export function WorkflowWorkspace() {
             key={run.id}
             run={run}
             openRun={nav.openRun}
+            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
             selection={nav.selection}
-            carriedChat={nav.carriedChat?.runId === run.id ? nav.carriedChat : null}
-            consumePendingAction={nav.consumePendingAction}
-            clearCarriedChat={nav.clearCarriedChat}
           />
         ) : nav.draft ? (
           <DraftCanvas
@@ -60,6 +58,7 @@ export function WorkflowWorkspace() {
             isNavGenCurrent={nav.isNavGenCurrent}
             getExplicitNavSeq={nav.getExplicitNavSeq}
             openRun={nav.openRun}
+            openDraft={(wf, opts) => nav.openTpl(wf, false, opts)}
             commitDraftRun={nav.commitDraftRun}
             selection={nav.selection}
           />

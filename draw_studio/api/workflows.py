@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 import math
-import re
 import uuid
 from contextlib import ExitStack
 from typing import Annotated, Any, Literal
@@ -12,12 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..workflows.agent_tools import DRAFT_SIZE_MAX, EditorTools, editor_revision, editor_value
 from ..workflows.chat_images import MAX_IMAGES, ChatImageRef, ChatImageUpload, ImageId, image_folder, resolve_images
-from ..workflows.composer_sessions import sync_composer
+from ..workflows.composer_sessions import composer_stage_key, read_composer, sync_composer
 from ..workflows.copilot import (
     AGENT_SESSION_KEY,
     COMPOSER_KEY,
     DRAFT_KEY,
     hydrate_agent_session,
+    public_exchange,
     recent_exchanges,
     start_studio_turn,
 )
@@ -25,6 +25,7 @@ from ..workflows.creative_service import ComposerContext
 from ..workflows.definitions import normalize_workflow_def, workflow_variables
 from ..workflows.engine import RUN_ID_RE, RunNotFound
 from ..workflows.harness_errors import HarnessError, host_disconnected_error
+from ..workflows.harness_store import SessionTarget
 from ..workflows.harness_telemetry import TurnTelemetry
 from ..workflows.operation_service import (
     OPERATION_ID,
@@ -69,7 +70,6 @@ from .requests.workflows import (
 )
 
 router = APIRouter(prefix="/api/workflows", tags=["工作流"])
-re_composer = re.compile(r"cr_[a-f0-9]{32}").fullmatch
 
 
 def _snapshot_revision(value: Any) -> str:
@@ -119,26 +119,19 @@ class AgentTurn(BaseModel):
     message: str = Field(max_length=4000)
     images: list[ChatImageUpload | ChatImageRef] = Field(default_factory=list, max_length=MAX_IMAGES)
     history: list[AgentMessage] = Field(default_factory=list, max_length=12)
-    workflow: WorkflowDraftInput
+    workflow: WorkflowDraftInput | None = None
     topic: str = Field(default="", max_length=2000)
     selected_step: str = Field(default="", max_length=48)
     selected_shot: ShotId | None = None
     workspace: Literal["workflow", "image", "video"] = "workflow"
+    target: SessionTarget | None = None
     composer: ComposerContext | None = None
-    composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
     composer_client: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     run_id: str | None = Field(default=None, max_length=80)
-    draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    draft_id: str | None = Field(default=None, pattern=r"^(?:wr_)?[a-f0-9]{32}$")
     conversation_key: str | None = Field(default=None, max_length=80)
     command: AgentCommandCall | None = None
     turn_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
-
-    @model_validator(mode="before")
-    @classmethod
-    def composer_workflow(cls, value):
-        if isinstance(value, dict) and value.get("workspace") in ("image", "video") and "workflow" not in value:
-            return {**value, "workflow": {"steps": []}}
-        return value
 
 
 class AgentTurnAccepted(BaseModel):
@@ -169,6 +162,7 @@ class ExchangeContent(BaseModel):
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     command: AgentCommandCall | None = None
     workspace: Literal["workflow", "image", "video"] | None = None
+    target: SessionTarget | None = None
     origin: Literal["studio", "host", "goal", "retry"] | None = None
     proposals: list[Proposal] = Field(default_factory=list)
     proposal_ids: list[str] = Field(default_factory=list)
@@ -371,6 +365,7 @@ class AgentSession(BaseModel):
     scope: str
     title: str = ""
     workspace: Literal["workflow", "image", "video"] = "workflow"
+    target: SessionTarget
     updated_at: str
     message_count: int = 0
     preview: str = ""
@@ -382,14 +377,26 @@ class AgentSession(BaseModel):
     active_operations: int = 0
 
 
+class SessionSyncResult(BaseModel):
+    synced: bool
+    status: Literal[
+        "synced",
+        "up_to_date",
+        "skipped_busy",
+        "unsupported",
+        "disconnected",
+        "not_found",
+        "epoch_reset",
+    ]
+    added_count: int = 0
+    upgraded_count: int = 0
+    in_progress: bool = False
+
+
 class AgentSessionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    scope: str = Field(min_length=1, max_length=80)
-    workspace: Literal["workflow", "image", "video"] = "workflow"
-    run_id: str | None = Field(default=None, max_length=80)
-    draft_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
-    composer_scope: str | None = Field(default=None, pattern=r"^cr_[a-f0-9]{32}$")
+    target: SessionTarget = Field(default_factory=lambda: SessionTarget(kind="none"))
     title: str = Field(default="", max_length=80)
 
 
@@ -407,7 +414,6 @@ def _valid_conversation_key(key: str) -> bool:
         RUN_ID_RE.fullmatch(key)
         or DRAFT_KEY.fullmatch(key)
         or COMPOSER_KEY.fullmatch(key)
-        or re_composer(key)
         or AGENT_SESSION_KEY.fullmatch(key)
     )
 
@@ -467,60 +473,19 @@ def agent_dsh_rotate_token(s: State):
     return s.dsh.rotate_token()
 
 
-def _seed_scope_session_if_needed(s: State, scope: str) -> None:
-    if not scope or not _valid_conversation_key(scope):
-        return
-    if s.harness_store.list_sessions(scope=scope, limit=1):
-        return
-    sessions = s.harness_sessions
-    with sessions.lock:
-        if sessions._deleting.get(scope, 0) > 0:
-            return
-        del_gen_before = sessions._deleted_generations.get(scope, 0)
-    with sessions.finalization_gate(scope):
-        with sessions.lock:
-            if sessions._deleting.get(scope, 0) > 0:
-                return
-            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
-                return
-        if s.harness_store.list_sessions(scope=scope, limit=1):
-            return
-        exchanges = recent_exchanges(s.root, scope)
-        if not exchanges:
-            return
-        last = exchanges[-1]
-        workspace = "image" if COMPOSER_KEY.fullmatch(scope) else "workflow"
-        run_id = scope if RUN_ID_RE.fullmatch(scope) and s.workflows.get_run(scope) else None
-        with sessions.lock:
-            if sessions._deleting.get(scope, 0) > 0:
-                return
-            if sessions._deleted_generations.get(scope, 0) != del_gen_before:
-                return
-        s.harness_store.ensure_session(
-            key=scope,
-            scope=scope,
-            workspace=workspace,
-            run_id=run_id,
-            title=exchanges[0].get("user", "")[:48],
-            message_count=len(exchanges),
-            preview=last.get("answer", ""),
-            activate=True,
-        )
-
-
 @readable(router, "/agent/sessions", response_model=AgentSessionList)
 def agent_sessions(
     s: State,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
-    scope: Annotated[str | None, Query(max_length=80)] = None,
+    include_background: Annotated[bool, Query()] = False,
 ):
-    if scope:
-        if not _valid_conversation_key(scope):
-            raise HarnessError("invalid_argument")
-        _seed_scope_session_if_needed(s, scope)
-    rows = s.harness_store.list_sessions(limit=limit, scope=scope)
+    rows = s.harness_store.list_sessions(limit=limit, include_background=include_background)
     run_names: dict[str, str | None] | None = None
-    if any(row.get("workspace") == "workflow" for row in rows):
+    if any(
+        (isinstance(row.get("target"), dict) and row["target"].get("kind") == "workflow_run")
+        or row.get("run_id")
+        for row in rows
+    ):
         try:
             run_names = {
                 item["id"]: str(item.get("workflow_name") or "").strip() or None
@@ -532,54 +497,158 @@ def agent_sessions(
     return {"sessions": [_hydrate_session(s, row, run_names=run_names) for row in rows]}
 
 
+def _extract_target_pair(target: SessionTarget) -> tuple[str, str | None]:
+    if target.kind == "workflow_run":
+        return "workflow_run", target.run_id
+    if target.kind == "workflow_draft":
+        return "workflow_draft", target.draft_id
+    return target.kind, None
+
+
 @router.post("/agent/sessions", response_model=AgentSession)
 def create_agent_session(body: AgentSessionCreate, s: State):
-    if not _valid_conversation_key(body.scope):
-        raise HarnessError("invalid_argument")
-    _seed_scope_session_if_needed(s, body.scope)
-    with s.harness_sessions.reserve_scope(body.scope, body.run_id):
-        existing = s.harness_store.list_sessions(limit=50, scope=body.scope)
-        if s.harness_sessions.is_turn_active(body.scope) or any(
-            s.harness_sessions.is_turn_active(row["key"]) for row in existing
-        ):
-            raise HarnessError("session_busy")
+    tk, tid = _extract_target_pair(body.target)
+    with s.harness_sessions.reserve_run(tid if tk == "workflow_run" else None):
+        if tk == "workflow_run":
+            if not tid or not s.workflows.get_run(tid):
+                raise HarnessError("not_found")
         row = s.harness_store.create_session(
-            scope=body.scope, workspace=body.workspace, run_id=body.run_id, title=body.title, activate=True,
+            target_kind=tk,
+            target_id=tid,
+            title=body.title,
         )
     hydrated = _hydrate_session(s, row)
     if getattr(s, "events", None) is not None:
-        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
+        s.events.publish(
+            "exchange",
+            {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated},
+            key=hydrated["key"],
+        )
     return hydrated
 
 
-@router.post("/agent/sessions/{key}/activate", response_model=AgentSession)
-def activate_agent_session(key: str, s: State):
+def _offline_rebind_error() -> HarnessError:
+    return HarnessError(
+        "host_disconnected",
+        status=503,
+        message="助手端离线，无法确认已停止远端任务，请连上助手端后再切换目标",
+        details={"reason": "host_disconnected"},
+    )
+
+
+def _rebind_session_target(s: State, key: str, new_kind: str, new_id: str | None) -> dict[str, Any]:
+    with s.harness_sessions.rebind_guard(key):
+        session = s.harness_store.get_session_sync_state(key)
+        if session is None:
+            raise HarnessError("not_found")
+        if session.get("background"):
+            raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
+        if new_kind == "workflow_run":
+            if not new_id or s.harness_sessions.is_run_deleting(new_id) or not s.workflows.get_run(new_id):
+                raise HarnessError("not_found")
+
+        dsh = getattr(s, "dsh", None)
+        dsh_sid = session["dsh_session_id"]
+        if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
+            raise HarnessError("session_busy")
+
+        old_kind = session["target_kind"]
+        old_id = session["target_id"]
+        if (old_kind, old_id) == (new_kind, new_id):
+            return _hydrate_session(s, session)
+
+        has_messages = int(session.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
+        needs_disarm = has_messages and old_kind != "none"
+        did_disarm = False
+        session_sync = getattr(s, "session_sync", None)
+
+        if needs_disarm:
+            if dsh is None or not dsh.connected:
+                raise _offline_rebind_error()
+            dsh.stop_if_active(dsh_sid, raise_on_disconnect=True)
+            did_disarm = True
+            if session_sync is not None and dsh.has_capability("session_sync"):
+                try:
+                    sync_res = session_sync.sync_session(
+                        key, force=True, timeout=5.0, allow_rebinding=True,
+                    )
+                    if isinstance(sync_res, dict):
+                        status = sync_res.get("status")
+                        if status == "skipped_busy":
+                            raise HarnessError("session_busy")
+                        if status == "disconnected" and not dsh.connected:
+                            raise _offline_rebind_error()
+                except HarnessError as exc:
+                    if exc.code == "session_busy":
+                        raise
+                    if exc.code == "host_disconnected" or not dsh.connected:
+                        raise _offline_rebind_error() from exc
+        elif has_messages and dsh is not None and dsh.connected:
+            dsh.stop_if_active(dsh_sid)
+            did_disarm = True
+            if session_sync is not None and dsh.has_capability("session_sync"):
+                try:
+                    sync_res = session_sync.sync_session(
+                        key, force=True, timeout=5.0, allow_rebinding=True,
+                    )
+                    if isinstance(sync_res, dict) and sync_res.get("status") == "skipped_busy":
+                        raise HarnessError("session_busy")
+                except HarnessError as exc:
+                    if exc.code == "session_busy":
+                        raise
+
+        with s.harness_sessions.finalization_gate(key), s.harness_sessions.reserve_run(
+            new_id if new_kind == "workflow_run" else None
+        ):
+            if dsh is not None and dsh.has_active_turn_for_session(dsh_sid):
+                raise HarnessError("session_busy")
+            if new_kind == "workflow_run":
+                if not new_id or not s.workflows.get_run(new_id):
+                    raise HarnessError("not_found")
+            latest = s.harness_store.get_session_sync_state(key)
+            if latest is None:
+                raise HarnessError("not_found")
+            if latest.get("background"):
+                raise HarnessError("invalid_argument", details={"reason": "不能修改后台步骤会话的目标"})
+            latest_kind = latest["target_kind"]
+            latest_id = latest["target_id"]
+            latest_has_msgs = int(latest.get("message_count") or 0) > 0 or bool(recent_exchanges(s.root, key))
+            if latest_has_msgs and latest_kind != "none" and not did_disarm:
+                if dsh is None or not dsh.connected:
+                    raise _offline_rebind_error()
+                raise HarnessError("session_busy")
+            updated = s.harness_store.update_session_target(key, new_kind, new_id)
+            if updated is None:
+                raise HarnessError("not_found")
+            if latest_kind == "workflow_draft" and (latest_kind, latest_id) != (new_kind, new_id):
+                s.harness_sessions.clear_draft_context(key)
+
+    hydrated = _hydrate_session(s, updated)
+    if getattr(s, "events", None) is not None:
+        s.events.publish(
+            "exchange",
+            {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated},
+            key=hydrated["key"],
+        )
+    return hydrated
+
+
+@router.patch("/agent/sessions/{key}/target", response_model=AgentSession)
+async def update_agent_session_target(key: str, body: SessionTarget, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
-    row = s.harness_store.get_session(key)
-    if row is None:
-        _seed_scope_session_if_needed(s, key)
-        row = s.harness_store.get_session(key)
-    if row is None:
-        raise HarnessError("not_found")
-    with s.harness_sessions.reserve_scope(key, row["scope"]):
-        row = s.harness_store.get_session(key)
-        if row is None:
-            raise HarnessError("not_found")
-        peers = s.harness_store.list_sessions(limit=50, scope=row["scope"])
-        if (
-            s.harness_sessions.is_turn_active(key)
-            or s.harness_sessions.is_turn_active(row["scope"])
-            or any(s.harness_sessions.is_turn_active(r["key"]) for r in peers)
-        ):
-            raise HarnessError("session_busy")
-        activated = s.harness_store.activate_session(key)
-    if activated is None:
-        raise HarnessError("not_found")
-    hydrated = _hydrate_session(s, activated)
-    if getattr(s, "events", None) is not None:
-        s.events.publish("exchange", {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated}, key=hydrated["key"])
-    return hydrated
+    new_kind, new_id = _extract_target_pair(body)
+    return await asyncio.to_thread(_rebind_session_target, s, key, new_kind, new_id)
+
+
+@router.post("/agent/sessions/{key}/sync", response_model=SessionSyncResult)
+async def sync_agent_session(key: str, s: State):
+    if not _valid_conversation_key(key):
+        raise HarnessError("invalid_argument")
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is None:
+        return SessionSyncResult(synced=False, status="unsupported")
+    return await asyncio.to_thread(session_sync.sync_session, key, force=True)
 
 
 def _conversation_rows(key: str, s: State, *, timeline: bool):
@@ -590,10 +659,10 @@ def _conversation_rows(key: str, s: State, *, timeline: bool):
     # so a poll across that handoff sees the pending exchange or its persisted reply.
     pending, writing = s.harness_sessions.timeline_activity(key) if timeline else (None, False)
     pending_question = s.harness_sessions.pending_question(key) if timeline else None
-    exchanges = recent_exchanges(s.root, key)
+    exchanges = [public_exchange(row) for row in recent_exchanges(s.root, key)]
     if timeline:
         if pending and all(row["id"] != pending["id"] for row in exchanges):
-            exchanges.append(dict(pending))
+            exchanges.append(public_exchange(dict(pending)))
     else:
         exchanges = [row for row in exchanges if row["state"] == "done"]
     for row in exchanges:
@@ -632,30 +701,43 @@ class ComposerSync(BaseModel):
     composer: ComposerContext | None = None
 
 
-@router.post("/agent/conversations/{key}/composer")
-def sync_agent_composer(key: str, body: ComposerSync, s: State) -> responses.ComposerSyncResult:
-    if not (COMPOSER_KEY.fullmatch(key) or AGENT_SESSION_KEY.fullmatch(key)):
-        raise HarnessError("invalid_argument", details={"fields": ["key"], "reason": "需要创作台会话编号"})
-    if AGENT_SESSION_KEY.fullmatch(key):
-        session = s.harness_store.get_session(key)
-        if not session or not COMPOSER_KEY.fullmatch(session["scope"]):
-            raise HarnessError("not_found")
+def _sync_composer_stage(body: ComposerSync, s: State) -> dict[str, Any]:
+    stage_key = composer_stage_key(body.workspace)
     snapshot = body.composer.model_dump(exclude_none=True) if body.composer else None
     if snapshot is not None and (snapshot.get("mode") != body.workspace or snapshot.get("revision") != body.revision):
         raise HarnessError("invalid_argument", details={"fields": ["composer"], "reason": "快照的工作区和版本须与请求一致"})
-    res = sync_composer(s.harness_store, key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
+    res = sync_composer(s.harness_store, stage_key, body.client, body.revision, body.workspace, snapshot, claim=body.claim)
     if res.get("patch") and getattr(s, "events", None) is not None:
         s.events.publish(
             "composer",
-            {"session_key": key, "workspace": body.workspace, "revision": res["patch"].get("revision") or body.revision, "patch": res["patch"]},
-            key=key,
+            {
+                "session_key": stage_key,
+                "workspace": body.workspace,
+                "revision": res["patch"].get("revision") or body.revision,
+                "patch": res["patch"],
+            },
+            key=stage_key,
         )
     return res
 
 
+@router.post("/agent/composer")
+def sync_stage_composer(body: ComposerSync, s: State) -> responses.ComposerSyncResult:
+    return _sync_composer_stage(body, s)
+
+
 @readable(router, "/agent/conversations/{key}/timeline", response_model=ConversationTimeline)
-def conversation_timeline(key: str, s: State):
-    return _conversation_rows(key, s, timeline=True)
+def conversation_timeline(
+    key: str,
+    s: State,
+    sync: Annotated[bool, Query()] = True,
+):
+    data = _conversation_rows(key, s, timeline=True)
+    if sync:
+        session_sync = getattr(s, "session_sync", None)
+        if session_sync is not None and callable(getattr(session_sync, "maybe_kick", None)):
+            session_sync.maybe_kick(key, reason="timeline")
+    return data
 
 
 @media_route(router, "/agent/conversations/{key}/images/{image_id}", "image/png", "image/jpeg", "image/webp")
@@ -670,12 +752,18 @@ def conversation_image(key: str, image_id: ImageId, request: Request, s: State):
 def delete_agent_conversation(key: str, s: State):
     if not _valid_conversation_key(key):
         raise HarnessError("invalid_argument")
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is not None and callable(getattr(session_sync, "cancel_followup", None)):
+        session_sync.cancel_followup(key)
+    dsh = getattr(s, "dsh", None)
     with s.harness_sessions.deletion_guard((key,)):
         dsh_session_id = s.harness_store.resolve_dsh_session_id(key)
+        if dsh is not None and dsh.has_active_turn_for_session(dsh_session_id):
+            raise HarnessError("session_busy")
         s.harness_sessions.forget(s.root, key)
         active = s.harness_store.delete_session(key)
-    if getattr(s, "dsh", None) is not None:
-        s.dsh.forget(dsh_session_id)
+    if dsh is not None:
+        dsh.forget(dsh_session_id)
     next_active = _hydrate_session(s, active) if active else None
     if getattr(s, "events", None) is not None:
         s.events.publish(
@@ -714,86 +802,207 @@ def answer_agent_question(key: str, body: AnswerAgentQuestion, s: State):
     )
 
 
-def _prepare_agent_turn_input(
-    body: AgentTurn, s: State,
-) -> tuple[EditorTools, str, str | None, str | None, str | None, dict | None, list[tuple[ChatImageRef, bytes]]]:
-    raw = body.workflow.model_dump(exclude_unset=True, by_alias=True)
-    if (
-        (not body.message.strip() and not body.images)
-        or (body.command and body.images)
-        or len(json.dumps(raw, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX
-    ):
-        raise HarnessError("invalid_argument")
-    if body.run_id is not None and (not RUN_ID_RE.fullmatch(body.run_id) or body.draft_id is not None):
-        raise HarnessError("invalid_argument")
-    if body.composer_scope and (body.workspace == "workflow" or body.run_id or body.draft_id):
-        raise HarnessError("invalid_argument")
-    scope_key = body.run_id or (f"wr_{body.draft_id}" if body.draft_id else body.composer_scope)
-    if body.conversation_key is not None:
-        if not _valid_conversation_key(body.conversation_key):
-            raise HarnessError("invalid_argument")
-        key = body.conversation_key
-    else:
-        key = scope_key
-    if raw.get("steps") == [] and not body.run_id:
+def _normalize_turn_workflow(raw: dict[str, Any] | None, *, allow_empty_steps: bool) -> dict[str, Any]:
+    if raw is None or (raw.get("steps") == [] and allow_empty_steps):
+        src = raw or {}
         wf = {
-            "name": str(raw.get("name") or "工作流")[:80],
+            "name": str(src.get("name") or "工作流")[:80],
             "steps": [],
-            "description": str(raw.get("description") or "")[:400],
-            "default_topic": str(raw.get("default_topic") or "")[:600],
-            "variables": workflow_variables(raw.get("variables") or {}),
+            "description": str(src.get("description") or "")[:400],
+            "default_topic": str(src.get("default_topic") or "")[:600],
+            "variables": workflow_variables(src.get("variables") or {}),
         }
     else:
         wf = normalize_workflow_def({**raw, "id": ""}, validate_graph=False)
-    wf.update(id=str(raw.get("id") or "")[:80], builtin=bool(raw.get("builtin")))
-    snapshot = {"workflow": wf, "topic": body.topic}
-    revision = None
+    src = raw or {}
+    wf.update(id=str(src.get("id") or "")[:80], builtin=bool(src.get("builtin")))
+    return wf
+
+
+def _resolve_requested_turn_target(body: AgentTurn) -> tuple[str, str | None, str | None]:
+    if body.run_id is not None and (not RUN_ID_RE.fullmatch(body.run_id) or body.draft_id is not None):
+        raise HarnessError("invalid_argument")
+    canon_draft = (
+        (body.draft_id if body.draft_id.startswith("wr_") else f"wr_{body.draft_id}")
+        if body.draft_id
+        else None
+    )
+    if body.workspace != "workflow" and (body.run_id or canon_draft or body.selected_step or body.selected_shot):
+        raise HarnessError("invalid_argument")
+    if body.target is not None:
+        tk, tid = _extract_target_pair(body.target)
+        if body.run_id is not None and (tk != "workflow_run" or tid != body.run_id):
+            raise HarnessError("invalid_argument")
+        if canon_draft is not None and (tk != "workflow_draft" or tid != canon_draft):
+            raise HarnessError("invalid_argument")
+        if "workspace" in body.model_fields_set:
+            expected_ws = tk if tk in ("image", "video") else "workflow"
+            if body.workspace != expected_ws:
+                raise HarnessError("invalid_argument")
+        return tk, tid, canon_draft
     if body.run_id:
-        saved = s.workflows.get_run(body.run_id)
+        return "workflow_run", body.run_id, None
+    if canon_draft:
+        return "workflow_draft", canon_draft, canon_draft
+    if body.workspace in ("image", "video"):
+        return body.workspace, None, None
+    return "none", None, None
+
+
+def _prepare_agent_turn_input(
+    body: AgentTurn, s: State,
+) -> tuple[
+    EditorTools,
+    str,
+    str | None,
+    str | None,
+    str | None,
+    dict | None,
+    list[tuple[ChatImageRef, bytes]],
+    tuple[str, str | None] | None,
+]:
+    raw_wf = body.workflow.model_dump(exclude_unset=True, by_alias=True) if body.workflow is not None else None
+    if (
+        (not body.message.strip() and not body.images)
+        or (body.command and body.images)
+        or (raw_wf is not None and len(json.dumps(raw_wf, ensure_ascii=False, allow_nan=False)) > DRAFT_SIZE_MAX)
+    ):
+        raise HarnessError("invalid_argument")
+
+    req_kind, req_id, canon_draft = _resolve_requested_turn_target(body)
+
+    if body.conversation_key is not None:
+        if not _valid_conversation_key(body.conversation_key):
+            raise HarnessError("invalid_argument")
+        key: str | None = body.conversation_key
+    elif body.run_id:
+        key = body.run_id
+    elif canon_draft:
+        key = canon_draft
+    else:
+        key = None
+
+    existing = s.harness_store.get_session_sync_state(key) if key else None
+    if existing is not None and existing.get("background"):
+        raise HarnessError("invalid_argument", details={"reason": "不能向后台步骤会话发送对话"})
+
+    if existing is not None and existing["target_kind"] != "none":
+        if (
+            existing["target_kind"] == "workflow_draft"
+            and req_kind == "workflow_run"
+            and req_id
+            and existing["target_id"] == req_id
+            and s.workflows.get_run(req_id) is not None
+        ):
+            eff_kind, eff_id = "workflow_run", req_id
+            auto_pin_target: tuple[str, str | None] | None = ("workflow_run", req_id)
+            caller_matches_pinned = True
+        else:
+            # Already pinned: ALWAYS execute against the session's persisted target (never drift silently).
+            eff_kind = existing["target_kind"]
+            eff_id = existing["target_id"]
+            auto_pin_target = None
+            caller_matches_pinned = (req_kind, req_id) == (eff_kind, eff_id)
+    else:
+        eff_kind, eff_id = req_kind, req_id
+        auto_pin_target = (eff_kind, eff_id) if (key is not None and eff_kind != "none") else None
+        caller_matches_pinned = True
+
+    eff_workspace = eff_kind if eff_kind in ("image", "video") else "workflow"
+    eff_run_id = eff_id if eff_kind == "workflow_run" else None
+
+    revision: str | None = None
+    selected_step = ""
+    selected_shot: str | None = None
+    composer_payload: dict[str, Any] | None = None
+    composer_from_store = False
+    composer_client = ""
+
+    if eff_kind == "workflow_run":
+        if not eff_run_id or s.harness_sessions.is_run_deleting(eff_run_id):
+            raise HarnessError("not_found")
+        saved = s.workflows.get_run(eff_run_id)
         if not saved:
             raise HarnessError("not_found")
         revision = editor_revision(saved)
         stored = saved["workflow"]
         normalized = normalize_workflow_def({**stored, "id": ""}, validate_graph=False)
-        if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value(
-            {"topic": saved["topic"], "workflow": normalized}
-        ):
-            raise HarnessError("revision_conflict", details={"current_revision": revision})
+        if caller_matches_pinned and raw_wf is not None:
+            wf = _normalize_turn_workflow(raw_wf, allow_empty_steps=False)
+            if editor_value({"topic": body.topic.strip(), "workflow": wf}) != editor_value(
+                {"topic": saved["topic"], "workflow": normalized}
+            ):
+                raise HarnessError("revision_conflict", details={"current_revision": revision})
+            selected_step = body.selected_step
+            selected_shot = body.selected_shot
         normalized.update(id=stored["id"], builtin=bool(stored.get("builtin")))
         snapshot = {"workflow": normalized, "topic": saved["topic"]}
-    elif body.workspace == "workflow":
-        draft_check_key = scope_key if (scope_key and DRAFT_KEY.fullmatch(scope_key)) else key
-        if draft_check_key and s.workflows.get_run(draft_check_key):
-            raise HarnessError("draft_already_saved", details={"run_id": draft_check_key})
+    elif eff_kind == "workflow_draft":
+        if eff_id and s.workflows.get_run(eff_id):
+            raise HarnessError("draft_already_saved", details={"run_id": eff_id})
+        if caller_matches_pinned and raw_wf is not None:
+            snapshot = {"workflow": _normalize_turn_workflow(raw_wf, allow_empty_steps=True), "topic": body.topic}
+            selected_step = body.selected_step
+            selected_shot = body.selected_shot
+        else:
+            draft_ctx = s.harness_sessions.get_draft_context(key, s.root) if key else None
+            if draft_ctx is not None:
+                snapshot = draft_ctx["snapshot"]
+                selected_step = draft_ctx.get("selected_step") or ""
+                selected_shot = draft_ctx.get("selected_shot")
+            else:
+                snapshot = {"workflow": _normalize_turn_workflow(None, allow_empty_steps=True), "topic": ""}
+    elif eff_kind in ("image", "video"):
+        snapshot = {"workflow": _normalize_turn_workflow(None, allow_empty_steps=True), "topic": ""}
+        if caller_matches_pinned and body.composer is not None:
+            composer_payload = body.composer.model_dump(exclude_none=True)
+            composer_client = body.composer_client
+        else:
+            stage_snap = read_composer(s.harness_store, composer_stage_key(eff_kind))
+            if isinstance(stage_snap, dict) and stage_snap.get("mode") == eff_kind:
+                composer_payload = stage_snap
+                composer_from_store = True
+            composer_client = body.composer_client if caller_matches_pinned else ""
+    else:
+        snapshot = {
+            "workflow": _normalize_turn_workflow(raw_wf, allow_empty_steps=True),
+            "topic": body.topic if raw_wf is not None else "",
+        }
+        if raw_wf is not None:
+            selected_step = body.selected_step
+            selected_shot = body.selected_shot
 
     dsh = getattr(s, "dsh", None)
     if dsh is None or not dsh.connected:
         raise host_disconnected_error()
     if not dsh.has_routable_model():
         raise HarnessError("model_unconfigured")
-    if body.workspace != "workflow" and (body.run_id or body.selected_step or body.selected_shot):
-        raise HarnessError("invalid_argument")
+
     editor = EditorTools(
         s,
         snapshot,
-        selected=body.selected_step,
-        run_id=body.run_id,
+        selected=selected_step,
+        run_id=eff_run_id,
         scope=key,
         revision=revision,
-        workspace=body.workspace,
-        selected_shot=body.selected_shot,
-        composer=body.composer.model_dump(exclude_none=True) if body.composer else None,
+        workspace=eff_workspace,
+        selected_shot=selected_shot,
+        composer=composer_payload,
     )
-    editor.composer_client = body.composer_client
+    editor.target_kind = eff_kind
+    editor.target_id = eff_id
+    editor.composer_client = composer_client
+    if composer_from_store:
+        editor.composer_from_store = True  # type: ignore[attr-defined]
     cmd = body.command.model_dump() if body.command else None
     images = resolve_images(s.root, key, body.images)
     prompt = body.message.strip() or "请看一下这些图片。"
-    return editor, prompt, revision, key, scope_key or key, cmd, images
+    return editor, prompt, revision, key, key, cmd, images, auto_pin_target
 
 
 @router.post("/agent/turn", response_model=AgentTurnAccepted, status_code=202)
 async def agent_turn(body: AgentTurn, s: State):
-    editor, prompt, revision, key, session_scope, cmd, images = await asyncio.to_thread(
+    editor, prompt, revision, key, session_scope, cmd, images, auto_pin_target = await asyncio.to_thread(
         _prepare_agent_turn_input, body, s,
     )
     return await start_studio_turn(
@@ -806,6 +1015,7 @@ async def agent_turn(body: AgentTurn, s: State):
         session_scope=session_scope,
         command=cmd,
         images=images,
+        auto_pin_target=auto_pin_target,
     )
 
 
@@ -882,7 +1092,10 @@ def run_shots(run_id: str, s: State, step_id: Annotated[str | None, Query(max_le
 
 
 class InlineRewrite(RewriteInput):
-    conversation_key: str | None = Field(default=None, pattern=r"^(?:as_[a-f0-9]{32}|wr_[A-Za-z0-9_-]{4,48})$")
+    conversation_key: str | None = Field(
+        default=None,
+        pattern=r"^(?:as_[a-f0-9]{32}|cr_[a-f0-9]{32}|wr_[A-Za-z0-9_-]{4,48})$",
+    )
 
 
 @router.post("/runs/{run_id}/steps/{step_id}/shots/rewrite", response_model=Proposal)
@@ -895,16 +1108,30 @@ def rewrite_shots(run_id: str, step_id: str, body: InlineRewrite, s: State):
         if not RUN_ID_RE.fullmatch(run_id):
             raise HarnessError("not_found")
         with ExitStack() as stack:
-            stack.enter_context(s.harness_sessions.reserve_scope(run_id, body.conversation_key))
+            stack.enter_context(s.harness_sessions.reserve_run(run_id))
+            if body.conversation_key:
+                stack.enter_context(s.harness_sessions.reserve_scope(body.conversation_key))
+                if s.harness_sessions.is_turn_active(body.conversation_key):
+                    raise HarnessError("busy")
+                dsh = getattr(s, "dsh", None)
+                if dsh is not None:
+                    dsh_sid = s.harness_store.resolve_dsh_session_id(body.conversation_key)
+                    if dsh.has_active_turn_for_session(dsh_sid):
+                        raise HarnessError("busy")
             if not s.workflows.get_run(run_id):
                 raise HarnessError("not_found")
-            key = s.harness_store.prompt_session(run_id, "workflow", run_id, body.conversation_key)
-            if key not in {run_id, body.conversation_key}:
+            exclude_keys = s.harness_sessions.active_keys() if not body.conversation_key else ()
+            key = s.harness_store.prompt_session(
+                "workflow_run",
+                run_id,
+                selected=body.conversation_key,
+                exclude_keys=exclude_keys,
+            )
+            if key != body.conversation_key:
                 stack.enter_context(s.harness_sessions.reserve_scope(key))
-                current = s.harness_store.get_session(key)
-                if current is None or current["scope"] != run_id:
+                if s.harness_store.get_session(key) is None:
                     raise HarnessError("session_busy")
-            with s.harness_sessions.track_shot_rewrite(key, scope=run_id):
+            with s.harness_sessions.track_shot_rewrite(key, target_run_id=run_id):
                 proposal = rewrite_prompt(
                     s, body, scope=key, run_id=run_id, step_id=step_id, record_model=metrics.record_model
                 )
@@ -976,8 +1203,30 @@ def create_run(
     s: State,
     body: CreateRunInput = Body(default_factory=CreateRunInput),
 ) -> responses.UpdatedRun:
-    run = s.workflows.create_run(body.model_dump(exclude_unset=True, by_alias=True))
-    s.harness_store.bind_scope_run_id(run["id"])
+    run = s.workflows.create_run(body.model_dump(exclude={"draft_id"}, exclude_unset=True, by_alias=True))
+    rid = run["id"]
+    promoted: list[dict[str, Any]] = []
+    try:
+        with s.harness_sessions.reserve_run(rid):
+            if s.workflows.get_run(rid) is not None:
+                promoted = s.harness_store.promote_draft_targets((rid, body.draft_id), rid)
+                for sess in promoted:
+                    s.harness_sessions.bind_active_lease_target_run(sess["key"], rid)
+                    s.harness_sessions.clear_draft_context(sess["key"])
+    except HarnessError as exc:
+        if exc.code != "not_found":
+            raise
+    if promoted and getattr(s, "events", None) is not None:
+        wf = run.get("workflow") if isinstance(run, dict) else None
+        wf_name = str(wf.get("name") or "").strip() or None if isinstance(wf, dict) else None
+        run_names = {rid: wf_name}
+        for sess in promoted:
+            hydrated = _hydrate_session(s, sess, run_names=run_names)
+            s.events.publish(
+                "exchange",
+                {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated},
+                key=hydrated["key"],
+            )
     return {"ok": True, "run": _public_run(run)}
 
 
@@ -1000,35 +1249,32 @@ def delete_run(run_id: str, s: State) -> responses.Ok:
     if not RUN_ID_RE.fullmatch(run_id):
         raise HTTPException(404, "工作流运行记录不存在")
 
-    def _owned_guard_keys() -> set[str]:
-        keys = set(s.harness_store.session_keys_for_run(run_id))
-        owner = s.harness_store.get_session(run_id)
-        if owner is None or owner["scope"] == run_id or owner["run_id"] == run_id:
-            keys.add(run_id)
-        return keys
+    with s.harness_sessions.run_deletion_guard(run_id):
+        if not s.workflows.delete_run(run_id):
+            raise HTTPException(404, "工作流运行记录不存在")
+        cleanup = s.harness_store.cleanup_deleted_run(run_id)
+        for bg_key in cleanup["deleted_bg_keys"]:
+            s.harness_sessions.forget(s.root, bg_key)
 
-    scope_keys = _owned_guard_keys()
-    forget_keys: list[str] = []
-    dsh_forget_ids: list[str] = []
-    for _ in range(3):
-        with s.harness_sessions.deletion_guard(scope_keys):
-            latest_keys = _owned_guard_keys()
-            if not latest_keys.issubset(scope_keys):
-                scope_keys |= latest_keys
-                continue
-            if not s.workflows.delete_run(run_id):
-                raise HTTPException(404, "工作流运行记录不存在")
-            dsh_forget_ids = s.harness_store.dsh_session_ids_for_scope(run_id)
-            forget_keys = s.harness_store.delete_scope_sessions(run_id)
-            for key in forget_keys:
-                s.harness_sessions.forget(s.root, key)
-            break
-    else:
-        raise HarnessError("session_busy")
-    dsh_forget = s.dsh.forget if getattr(s, "dsh", None) is not None else None
-    if dsh_forget is not None:
-        for key in list(dict.fromkeys([*forget_keys, *dsh_forget_ids])):
-            dsh_forget(key)
+    session_sync = getattr(s, "session_sync", None)
+    if session_sync is not None and callable(getattr(session_sync, "cancel_followup", None)):
+        for bg_key in cleanup["deleted_bg_keys"]:
+            session_sync.cancel_followup(bg_key)
+    dsh = getattr(s, "dsh", None)
+    if dsh is not None:
+        for dsh_id in cleanup["deleted_bg_dsh_ids"]:
+            dsh.forget(dsh_id)
+    events = getattr(s, "events", None)
+    if events is not None:
+        for sess in cleanup["detached_sessions"]:
+            hydrated = _hydrate_session(s, sess)
+            events.publish(
+                "exchange",
+                {"session_key": hydrated["key"], "phase": "session_updated", "session": hydrated},
+                key=hydrated["key"],
+            )
+        for prop in cleanup["expired_proposals"]:
+            events.publish("proposal", prop, key=prop.get("proposal_id"))
     return {"ok": True}
 
 

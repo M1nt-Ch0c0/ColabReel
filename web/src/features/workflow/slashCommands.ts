@@ -22,7 +22,6 @@ export interface CommandState {
   busy: boolean
   locked: boolean
   connected: boolean
-  previewing: boolean
   empty: boolean
   resolving?: boolean
 }
@@ -101,10 +100,9 @@ export function disabledReason(cmd: SlashCommand, s: CommandState): string | nul
     switch (cmd.name) {
       case 'new':
         if (s.resolving) return C.settings.loading
-        return s.previewing ? d.preview : null
+        return null
       case 'clear':
         if (s.resolving) return C.settings.loading
-        if (s.previewing) return d.preview
         return s.empty ? d.empty : null
       case 'history':
       case 'settings':
@@ -120,7 +118,6 @@ export function disabledReason(cmd: SlashCommand, s: CommandState): string | nul
     }
   }
   if (s.resolving) return C.settings.loading
-  if (s.previewing) return d.preview
   if (s.locked) return d.locked
   if (!s.connected) return d.offline
   if (s.busy) return d.busy

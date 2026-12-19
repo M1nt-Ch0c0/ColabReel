@@ -12,7 +12,7 @@
 
 | 工具 | 作用 | 关键参数 | 说明 |
 |---|---|---|---|
-| `studio_read_context` | 读取当前工作区、工作流摘要、选中节点/镜头、创作台草稿与参考槽 | 无 | 返回 `workflow.steps` 摘要、`held_gpus`、`agent_settings` 与当前修订号 |
+| `studio_read_context` | 读取当前工作区、工作目标、工作流摘要、选中节点/镜头、创作台草稿与参考槽 | 无 | 始终返回 `held_gpus`、`target`、`agent_settings` 与当前修订号（创作台模式 `workflow` 为 `null`） |
 | `studio_get_catalog` | 查询合法模型、视频工作流、卸载模式、H3 精度/帧数对齐、ComfyUI、上下界与节点目录 | `section`, `sections` | 支持 `section="all"`、`sections[]` 批量查询或省略参数取全部分区；投影 `size_presets`、`h3_precisions`、`frame_alignment`、`frame_presets`、`video_tasks` 与工作流上限 |
 
 ## B. 工作流、模板与运行（9）
@@ -23,10 +23,10 @@
 | `studio_manage_template` | 保存或删除自定义模板 | `op` (`save`\|`delete`), `template_id`, `name`, `description` | 支持覆盖 `name`/`description`，自动剥离运行局部 `asset_files`，保护内置模板 |
 | `studio_list_runs` | 查看工作流运行记录与草稿 | `limit` | 返回状态、进度与成片摘要 |
 | `studio_create_draft` | 从模板、工作流定义或当前草稿创建运行记录 | `template_id`, `definition`, `topic`, `request_id` | 支持 `request_id` 幂等创建；未保存草稿省略 `request_id` 时复用 `draft_id` 并承接当前会话与活动编辑视图 |
-| `studio_read_workflow` | 读取当前工作流的主题、变量、步骤、选中节点与运行状态 | 无 | 有界返回步骤配置与状态 |
+| `studio_read_workflow` | 读取当前工作流（或指定 `run_id`）的主题、变量、步骤、选中节点与运行状态 | `run_id` | 有界返回步骤配置与状态；传入 `run_id` 支持跨工作区只读查看 |
 | `studio_list_nodes` | 列出可编排节点的默认配置、端口与合法选项 | `step_type`, `step_types`, `detail` | 空参数 `{}` 一次返回全部 7 类节点完整定义（含 `name`/`config_options`/`config_notes`）；支持单选/多选及 `detail="summary"` |
 | `studio_edit_workflow` | 用 `operations[]` 原子编辑草稿（最多 64 项） | `operations` | 已保存运行立即落盘（`state="saved"`）；支持 `set_description`/`rename_workflow.description` 同步副标题；`name`/`enabled`/`pause_after`/`position` 放顶层；校验 H3 `num_frames` `17*n+5` 对齐 |
-| `studio_validate_workflow` | 预检当前草稿的连线、素材、变量引用与 H3 帧数对齐 | 无 | 检查上游端口类型、环、未解析变量、`num_frames_unaligned` 及 `h3_prompt`/`video_gen` 帧数不一致警告 |
+| `studio_validate_workflow` | 预检当前草稿（或指定 `run_id`）的连线、素材、变量引用与 H3 帧数对齐 | `run_id` | 检查上游端口类型、环、未解析变量、`num_frames_unaligned` 及 `h3_prompt`/`video_gen` 帧数不一致警告；传入 `run_id` 支持跨工作区只读预检 |
 | `studio_manage_run_assets` | 查看、绑定作品库图片或移除运行素材 | `op`, `run_id`, `step_id`, `round_ids`, `filename` | 面向 `asset_input` / `image_gen` 步骤 |
 
 ## C. 逐镜读写、改写与运行控制（6）

@@ -1,70 +1,220 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from 'react'
 import { api, registerPromptChatHandler } from '../../../api/client'
-import { useStudioEvent, useStudioReset } from '../../../api/events'
-import type { AgentSession, Operation, SavedAgentExchange } from '../../../api/types'
+import { useStudioEvent, useStudioReset, type ExchangeSsePayload } from '../../../api/events'
+import type { AgentSession, Operation, SavedAgentExchange, SessionTarget } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { AGENT_COPY as C } from '../agentCopy'
 import { publishProposalStatus } from '../ProposalCard'
 import { exchangeOperationIds, savedProposals } from './agentHistory'
 import { reconcileDetachedOutcome, reconcileLiveSseTerminal, reconcileTerminalExchange } from './agentReconcile'
 import type { AgentAction, AgentConversationState } from './agentReducer'
+import { selectBusy } from './agentSelectors'
 import {
   captureEditorToken,
   type AgentBinding,
   type AgentTab,
   type DetachedTurn,
-  type PreviewState,
 } from './agentTypes'
+import { deriveStageTarget, normalizeSessionTarget, sameSessionTarget } from './sessionTarget'
 
 export { reconcileDetachedOutcome, reconcileTerminalExchange }
 
+export interface TimelineLoadOptions {
+  fromReset?: boolean
+  skipSyncKick?: boolean
+  fromSynced?: boolean
+}
+
+export interface QueuedTimelineLoad {
+  key: string
+  fromReset: boolean
+  skipSyncKick: boolean
+  fromSynced: boolean
+}
+
+/**
+ * Per-key single-flight coordinator for GET /timeline reloads.
+ * Lets a new activeKey start immediately if an older key is still in flight,
+ * preventing root-singleton deadlock and cross-key queued flag leaks.
+ */
+export class TimelineLoadCoordinator {
+  private inFlightKey = ''
+  private loadSeq = 0
+  private queued: QueuedTimelineLoad | null = null
+
+  begin(key: string, opts: TimelineLoadOptions = {}): { seq: number } | null {
+    const fromReset = !!opts.fromReset
+    const skipSyncKick = !!opts.skipSyncKick
+    const fromSynced = !!opts.fromSynced
+    if (this.inFlightKey === key) {
+      const prev = this.queued && this.queued.key === key ? this.queued : null
+      this.queued = {
+        key,
+        fromReset: (prev?.fromReset ?? false) || fromReset,
+        skipSyncKick: prev ? (prev.skipSyncKick && skipSyncKick) : skipSyncKick,
+        fromSynced: (prev?.fromSynced ?? false) || fromSynced,
+      }
+      return null
+    }
+    this.loadSeq += 1
+    this.inFlightKey = key
+    this.queued = null
+    return { seq: this.loadSeq }
+  }
+
+  isCurrent(seq: number, key: string): boolean {
+    return this.loadSeq === seq && this.inFlightKey === key
+  }
+
+  finish(seq: number, key: string, activeKey: string): TimelineLoadOptions | null {
+    if (this.loadSeq !== seq) return null
+    if (this.inFlightKey === key) this.inFlightKey = ''
+    const next = this.queued
+    this.queued = null
+    if (!next || next.key !== key || activeKey !== key) return null
+    return {
+      fromReset: next.fromReset,
+      skipSyncKick: next.skipSyncKick,
+      fromSynced: next.fromSynced,
+    }
+  }
+
+  reset(): void {
+    this.loadSeq += 1
+    this.inFlightKey = ''
+    this.queued = null
+  }
+}
+
+export function createTimelineLoadGuards(
+  coord: TimelineLoadCoordinator,
+  seq: number,
+  targetKey: string,
+  getMountedKey: () => string,
+) {
+  return {
+    /** Valid only while this specific in-flight request is still the latest active load for targetKey. */
+    isLoadCurrent: () => getMountedKey() === targetKey && coord.isCurrent(seq, targetKey),
+    /** Valid for post-finish async side-effects (enqueueReconcile microtasks) while targetKey stays mounted. */
+    isKeyMounted: () => getMountedKey() === targetKey,
+  }
+}
+
+export interface SyncedExchangePlan {
+  reloadTimeline: boolean
+  skipSyncKick: boolean
+  invalidateInitialized: boolean
+  markUnread: boolean
+  refreshWorkspace: boolean
+  reloadSessions: boolean
+}
+
+export function planSyncedExchangeReaction(
+  payload: Extract<ExchangeSsePayload, { phase: 'synced' }>,
+  shown: { open: boolean; tab: string; drawerOpen: boolean },
+): SyncedExchangePlan {
+  const hasChanges = (payload.added_count ?? 0) > 0 || (payload.upgraded_ids?.length ?? 0) > 0
+  const viewingLiveChat = shown.open && shown.tab === 'chat'
+  return {
+    reloadTimeline: viewingLiveChat,
+    skipSyncKick: viewingLiveChat,
+    invalidateInitialized: !viewingLiveChat,
+    markUnread: !viewingLiveChat && hasChanges,
+    refreshWorkspace: !viewingLiveChat && hasChanges,
+    reloadSessions: shown.drawerOpen,
+  }
+}
+
+export function resolveHostReconnectAction(params: {
+  wasConnected: boolean
+  nowConnected: boolean
+  sseEnabled: boolean
+  shown: { open: boolean; tab: string }
+}): 'sync' | 'invalidate' | 'none' {
+  if (!params.sseEnabled || !params.nowConnected || params.wasConnected) return 'none'
+  return params.shown.open && params.shown.tab === 'chat'
+    ? 'sync'
+    : 'invalidate'
+}
+
 interface UseAgentTimelineArgs {
-  scopeKey: string
   activeKey: string
   activeKeyRef: RefObject<string>
-  resolvedScope: string
+  sessionReady: boolean
+  sessionReadyRef: RefObject<boolean>
+  activeSessionTargetRef: RefObject<SessionTarget>
+  activeSessionMessageCountRef: RefObject<number>
   open: boolean
+  tab: AgentTab
   latestBinding: RefObject<AgentBinding>
   stateRef: RefObject<AgentConversationState>
   dispatch: Dispatch<AgentAction>
   operationRef: RefObject<Operation[]>
   turnHandoffsRef: RefObject<Map<string, DetachedTurn>>
   rememberOperations: (incoming: Operation[], polled?: boolean) => void
-  shownRef: RefObject<{ open: boolean; tab: string; drawerOpen: boolean; preview: boolean }>
+  shownRef: RefObject<{ open: boolean; tab: string; drawerOpen: boolean }>
   handledRemoteEditors: RefObject<Set<string>>
   setOpen: (open: boolean) => void
   setTab: (tab: AgentTab) => void
-  setPreview: React.Dispatch<React.SetStateAction<PreviewState | null>>
   setDrawerOpen: (open: boolean) => void
   setUnread: (unread: boolean) => void
   triggerOpsSync: () => void
-  upsertSession: (patch: Partial<AgentSession> & { key: string }) => void
-  reloadSessions: () => Promise<void>
+  onSessionUpdated: (session: Partial<AgentSession> & { key: string }) => void
+  onSessionDeleted: (key: string, nextActive: AgentSession | null) => void
+  onMaterializedDraft?: (sessionKey: string, draftId: string) => void
+  reloadSessions: () => Promise<AgentSession[] | null>
   onHostDisconnected?: () => number
-  onPromotedRun?: (runId: string) => void
   onTurnSettled?: (turnId: string) => void
 }
 
-function snapshotCurrentHandoff(id: string, key: string, base: AgentBinding): DetachedTurn {
+function snapshotCurrentHandoff(
+  id: string,
+  key: string,
+  base: AgentBinding,
+  sessionTarget: SessionTarget,
+): DetachedTurn {
+  const stageTarget = deriveStageTarget(base)
+  const effectiveTarget = sessionTarget.kind !== 'none' ? normalizeSessionTarget(sessionTarget) : stageTarget
+  const matchedStageAtStart = sameSessionTarget(effectiveTarget, stageTarget)
   return {
     id,
     key,
     baseToken: base.getEditorToken?.() ?? captureEditorToken(base),
     baseEditor: base.editor,
-    status: base.status,
-    runId: base.runId,
-    workspace: base.workspace,
-    navIntentSeq: base.getNavIntentSeq?.(),
+    target: effectiveTarget,
+    matchedStageAtStart,
+    status: matchedStageAtStart ? base.status : undefined,
+    runId: effectiveTarget.kind === 'workflow_run' ? (effectiveTarget.run_id ?? undefined) : undefined,
+    workspace: effectiveTarget.kind === 'image' || effectiveTarget.kind === 'video' ? effectiveTarget.kind : undefined,
+    navIntentSeq: matchedStageAtStart ? base.getNavIntentSeq?.() : undefined,
     serverStarted: true,
   }
 }
 
+export function shouldReuseSessionForPromptChat(params: {
+  sessionReady: boolean
+  activeKey: string
+  busy: boolean
+  sessionTarget: SessionTarget
+  requestedTarget: SessionTarget
+  exchangeCount: number
+  messageCount: number
+}): boolean {
+  if (!params.sessionReady || !params.activeKey || params.busy) return false
+  const curTarget = normalizeSessionTarget(params.sessionTarget)
+  if (sameSessionTarget(curTarget, params.requestedTarget)) return true
+  return curTarget.kind === 'none' && params.exchangeCount === 0 && params.messageCount === 0
+}
+
 export function useAgentTimeline({
-  scopeKey,
   activeKey,
   activeKeyRef,
-  resolvedScope,
+  sessionReady,
+  sessionReadyRef,
+  activeSessionTargetRef,
+  activeSessionMessageCountRef,
   open,
+  tab,
   latestBinding,
   stateRef,
   dispatch,
@@ -75,20 +225,19 @@ export function useAgentTimeline({
   handledRemoteEditors,
   setOpen,
   setTab,
-  setPreview,
   setDrawerOpen,
   setUnread,
   triggerOpsSync,
-  upsertSession,
+  onSessionUpdated,
+  onSessionDeleted,
+  onMaterializedDraft,
   reloadSessions,
   onHostDisconnected,
-  onPromotedRun,
   onTurnSettled,
 }: UseAgentTimelineArgs) {
   const toast = useStore(s => s.toast)
   const [syncSeq, setSyncSeq] = useState(0)
 
-  // Persistent refs keyed by activeKey so explicit syncs never reset initialized/seenDone/seenOperations.
   const lastRevisionRef = useRef<string | null>(null)
   const initializedForKeyRef = useRef('')
   const lastSyncSeqRef = useRef(0)
@@ -97,12 +246,11 @@ export function useAgentTimeline({
   const settledTurnIdsRef = useRef(new Set<string>())
   const wasWritingRef = useRef(false)
   const failedRef = useRef(false)
-  const inFlightRef = useRef(false)
-  const queuedRef = useRef<{ pending: boolean; fromReset: boolean }>({ pending: false, fromReset: false })
+  const loadCoordRef = useRef<TimelineLoadCoordinator | null>(null)
+  if (!loadCoordRef.current) loadCoordRef.current = new TimelineLoadCoordinator()
   const mountedKeyRef = useRef(activeKey)
   mountedKeyRef.current = activeKey
 
-  // Strict FIFO chain for async terminal side-effects and back-to-back round baseline snapshots.
   const reconcileChainRef = useRef<Promise<void>>(Promise.resolve())
   const chainDepthRef = useRef(0)
 
@@ -121,6 +269,7 @@ export function useAgentTimeline({
   }, [])
 
   const resetTimelineCursor = useCallback(() => {
+    loadCoordRef.current?.reset()
     lastRevisionRef.current = null
     initializedForKeyRef.current = ''
     seenOperationsRef.current.clear()
@@ -141,35 +290,58 @@ export function useAgentTimeline({
     }
   }, [activeKey, resetTimelineCursor])
 
+  // Single global prompt-chat hook for Composer rewrite (/api/prompt) and inline shot rewrite.
+  // Injects into the active session iff idle AND (already attached to the exact target OR empty unpinned);
+  // otherwise omits conversation_key so the backend creates/reuses a clean session without hijacking chat.
   useEffect(() => {
-    return registerPromptChatHandler(scopeKey, finished => {
+    return registerPromptChatHandler((target, finished) => {
       if (!finished) {
-        setOpen(true)
-        setTab('chat')
-        setPreview(null)
-        setDrawerOpen(false)
-        triggerTimelineSync()
-        return resolvedScope === scopeKey ? activeKeyRef.current : undefined
+        if (shouldReuseSessionForPromptChat({
+          sessionReady: sessionReadyRef.current,
+          activeKey: activeKeyRef.current,
+          busy: selectBusy(stateRef.current),
+          sessionTarget: activeSessionTargetRef.current,
+          requestedTarget: target,
+          exchangeCount: stateRef.current.exchanges.length,
+          messageCount: activeSessionMessageCountRef.current ?? 0,
+        })) {
+          setOpen(true)
+          setTab('chat')
+          setDrawerOpen(false)
+          triggerTimelineSync()
+          return activeKeyRef.current
+        }
+        return undefined
       }
       triggerTimelineSync()
+      void reloadSessions()
       return undefined
     })
-  }, [activeKeyRef, resolvedScope, scopeKey, setDrawerOpen, setOpen, setPreview, setTab, triggerTimelineSync])
+  }, [
+    activeKeyRef, activeSessionMessageCountRef, activeSessionTargetRef, reloadSessions, sessionReadyRef,
+    setDrawerOpen, setOpen, setTab, stateRef, triggerTimelineSync,
+  ])
 
-  const loadOnce = useCallback(async (fromReset = false) => {
-    if (!activeKey || resolvedScope !== scopeKey) return
-    if (inFlightRef.current) {
-      queuedRef.current = { pending: true, fromReset: queuedRef.current.fromReset || fromReset }
-      return
-    }
-    inFlightRef.current = true
+  const loadOnce = useCallback(async (opts: TimelineLoadOptions = {}) => {
+    const fromReset = !!opts.fromReset
+    const skipSyncKick = !!opts.skipSyncKick
+    const fromSynced = !!opts.fromSynced
+    if (!activeKey || !sessionReady) return
     const targetKey = activeKey
-    const isStillActive = () => mountedKeyRef.current === targetKey
+    const coord = loadCoordRef.current!
+    const started = coord.begin(targetKey, opts)
+    if (!started) return
+    const { seq } = started
+    const { isLoadCurrent, isKeyMounted } = createTimelineLoadGuards(
+      coord,
+      seq,
+      targetKey,
+      () => mountedKeyRef.current,
+    )
     try {
-      const timeline = await api.wf.conversation(targetKey)
-      if (!isStillActive()) return
+      const timeline = await api.wf.conversation(targetKey, skipSyncKick ? { sync: false } : undefined)
+      if (!isLoadCurrent()) return
 
-      // Read post-await live state so SSE events delivered while GET /timeline was in flight are never regressed.
       const liveExchanges = stateRef.current.exchanges
       const hadWorkingNow = liveExchanges.some(row => row.state === 'working')
       const alreadyDoneLocal = new Set(liveExchanges.filter(row => row.state === 'done').map(row => row.id))
@@ -187,6 +359,7 @@ export function useAgentTimeline({
 
       if (
         !fromReset
+        && !fromSynced
         && initialized
         && revision
         && revision === lastRevisionRef.current
@@ -215,7 +388,7 @@ export function useAgentTimeline({
           resolvedDetached.push({ row, handoff })
         }
       }
-      if (!writing && stateRef.current.turn.phase !== 'preparing') {
+      if (!writing && stateRef.current.turn.phase !== 'preparing' && !fromSynced) {
         for (const [turnId, handoff] of [...turnHandoffsRef.current.entries()]) {
           if (handoff.key === targetKey && !handoff.serverStarted && !visibleSaved.some(row => row.id === turnId)) {
             turnHandoffsRef.current.delete(turnId)
@@ -258,6 +431,7 @@ export function useAgentTimeline({
         revision: revision ?? null,
         pendingQuestion: hasStaleWorkingRow ? null : (pendingQuestion ?? null),
         fromReset,
+        preserveActiveTurn: fromSynced && !fromReset,
       })
 
       const newlyLinked = visibleSaved.flatMap(exchangeOperationIds).filter(id => !seenOperationsRef.current.has(id))
@@ -282,7 +456,7 @@ export function useAgentTimeline({
 
       if (resolvedDetached.length > 0 || remoteFinished || hasResolvedRunDetached) {
         enqueueReconcile(async () => {
-          if (!isStillActive()) return
+          if (!isKeyMounted()) return
           for (const { row, handoff } of resolvedDetached) {
             if (handoff.runId || handoff.workspace) continue
             await reconcileDetachedOutcome({
@@ -290,21 +464,30 @@ export function useAgentTimeline({
               handoff,
               activeKeyRef,
               latestBinding,
+              activeSessionTargetRef,
               dispatch,
               handledRemoteEditors,
+              onMaterializedDraft,
             })
           }
-          if (!isStillActive()) return
+          if (!isKeyMounted()) return
           if (remoteFinished) {
             void useStore.getState().loadWf()
             void useStore.getState().loadRounds()
             void useStore.getState().refresh()
             if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
-            if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
             if (shownRef.current.drawerOpen) void reloadSessions()
           }
           if (remoteFinished || hasResolvedRunDetached) {
-            const refreshed = await latestBinding.current.refresh?.().catch(() => undefined)
+            const curRunId = latestBinding.current.runId
+            const sessTarget = normalizeSessionTarget(activeSessionTargetRef.current)
+            const shouldRefreshActiveRun = !!curRunId && (
+              (sessTarget.kind === 'workflow_run' && sessTarget.run_id === curRunId)
+              || resolvedDetached.some(({ handoff }) => handoff.runId === curRunId)
+            )
+            const refreshed = shouldRefreshActiveRun
+              ? await latestBinding.current.refresh?.().catch(() => undefined)
+              : undefined
             for (const { row, handoff } of resolvedDetached) {
               if (!handoff.runId) continue
               await reconcileDetachedOutcome({
@@ -312,44 +495,43 @@ export function useAgentTimeline({
                 handoff,
                 activeKeyRef,
                 latestBinding,
+                activeSessionTargetRef,
                 dispatch,
                 handledRemoteEditors,
-                preRefreshed: refreshed ?? undefined,
+                preRefreshed: handoff.runId === curRunId ? (refreshed ?? undefined) : undefined,
+                onMaterializedDraft,
               })
             }
           }
         })
       }
     } catch {
-      if (isStillActive()) {
+      if (isLoadCurrent()) {
         dispatch({ type: 'MARK_LOADED', key: targetKey })
         if (!failedRef.current && document.visibilityState === 'visible') toast(C.toast.historyFailed, 'err')
+        failedRef.current = true
       }
-      failedRef.current = true
     } finally {
-      inFlightRef.current = false
-      if (queuedRef.current.pending && isStillActive()) {
-        const nextFromReset = queuedRef.current.fromReset
-        queuedRef.current = { pending: false, fromReset: false }
-        void loadOnce(nextFromReset)
+      const nextOpts = coord.finish(seq, targetKey, mountedKeyRef.current)
+      if (nextOpts) {
+        void loadOnce(nextOpts)
       }
     }
   }, [
-    activeKey, activeKeyRef, dispatch, enqueueReconcile, handledRemoteEditors, latestBinding,
-    onTurnSettled, operationRef, reloadSessions, resolvedScope, scopeKey, setPreview, setUnread,
-    shownRef, stateRef, toast, triggerOpsSync, turnHandoffsRef,
+    activeKey, activeKeyRef, activeSessionTargetRef, dispatch, enqueueReconcile,
+    handledRemoteEditors, latestBinding, onMaterializedDraft, onTurnSettled, operationRef, reloadSessions,
+    sessionReady, setUnread, shownRef, stateRef, toast, triggerOpsSync, turnHandoffsRef,
   ])
 
-  // Initial timeline load when opened (if not yet initialized for activeKey) and explicit sync requests.
   useEffect(() => {
-    if (!activeKey || resolvedScope !== scopeKey) return
+    if (!activeKey || !sessionReady) return
     const explicitSync = syncSeq !== lastSyncSeqRef.current
     if (explicitSync) {
       lastSyncSeqRef.current = syncSeq
     }
     const hasPendingWork = [...turnHandoffsRef.current.values()].some(h => h.key === activeKey)
       || Object.values(stateRef.current.detachedTurns).some(h => h.key === activeKey)
-    if (open) {
+    if (open && (tab === 'chat' || hasPendingWork)) {
       if (initializedForKeyRef.current !== activeKey || explicitSync || hasPendingWork) {
         void loadOnce()
       }
@@ -361,24 +543,33 @@ export function useAgentTimeline({
         lastRevisionRef.current = null
       }
     }
-  }, [activeKey, loadOnce, open, resolvedScope, scopeKey, stateRef, syncSeq, turnHandoffsRef])
+  }, [activeKey, loadOnce, open, sessionReady, stateRef, syncSeq, tab, turnHandoffsRef])
 
-  // Single-stream SSE stays enabled for the resolved scope regardless of whether the panel is open,
-  // so collapsed panels apply live workflow/composer updates and set unread badges in real time.
-  const sseEnabled = !!activeKey && resolvedScope === scopeKey
+  const sseEnabled = !!activeKey && sessionReady
 
+  // Always subscribe to global exchange SSE so `session_updated`, `session_deleted`, and
+  // non-active session `running` transitions keep the session drawer accurate in real time.
   useStudioEvent('exchange', frame => {
     const payload = frame.data
     if (payload.phase === 'session_updated') {
-      if (payload.session) upsertSession(payload.session)
-      if (shownRef.current.drawerOpen) void reloadSessions()
+      if (payload.session) onSessionUpdated(payload.session)
       return
     }
     if (payload.phase === 'session_deleted') {
-      if (shownRef.current.drawerOpen) void reloadSessions()
+      onSessionDeleted(payload.session_key, payload.next_active ?? null)
       return
     }
 
+    if (payload.phase === 'started' && !payload.exchange?.background) {
+      onSessionUpdated({ key: payload.session_key, running: true })
+    } else if (
+      (payload.phase === 'done' || payload.phase === 'error' || payload.phase === 'stopped')
+      && !payload.exchange?.background
+    ) {
+      onSessionUpdated({ key: payload.session_key, running: false })
+    }
+
+    if (!sessionReadyRef.current) return
     const currentKey = activeKeyRef.current
     if (!currentKey || payload.session_key !== currentKey) return
 
@@ -389,20 +580,26 @@ export function useAgentTimeline({
       if (handoff) {
         handoff.serverStarted = true
       } else if (payload.exchange) {
-        const captured = snapshotCurrentHandoff(turnId, currentKey, latestBinding.current)
+        const captured = snapshotCurrentHandoff(
+          turnId,
+          currentKey,
+          latestBinding.current,
+          payload.exchange.target ?? activeSessionTargetRef.current,
+        )
         turnHandoffsRef.current.set(turnId, captured)
         handoff = captured
         if (chainDepthRef.current > 0) {
-          // Refresh baseline snapshot strictly after any in-flight prior round's apply/refresh finishes.
           enqueueReconcile(() => {
             if (activeKeyRef.current !== currentKey) return
             const live = latestBinding.current
+            const liveStage = deriveStageTarget(live)
+            const effTarget = captured.target ?? liveStage
+            const matched = sameSessionTarget(effTarget, liveStage)
+            captured.matchedStageAtStart = matched
             captured.baseToken = live.getEditorToken?.() ?? captureEditorToken(live)
             captured.baseEditor = live.editor
-            captured.status = live.status
-            captured.runId = live.runId
-            captured.workspace = live.workspace
-            captured.navIntentSeq = live.getNavIntentSeq?.()
+            captured.status = matched ? live.status : undefined
+            captured.navIntentSeq = matched ? live.getNavIntentSeq?.() : undefined
           })
         }
       }
@@ -419,23 +616,28 @@ export function useAgentTimeline({
       const turnId = payload.turn_id
       const ev = payload.event
 
-      // Always execute live delta side-effects even when payload.exchange snapshot is also included.
       if (ev) {
         if (ev.type === 'session_updated' && ev.key && ev.title) {
-          upsertSession({ key: ev.key, title: ev.title })
+          onSessionUpdated({ key: ev.key, title: ev.title })
         } else if (ev.type === 'tool') {
           const handoff = turnHandoffsRef.current.get(turnId)
           if (ev.operations?.length) rememberOperations(ev.operations)
           if (ev.run_updated?.length) {
-            for (const update of ev.run_updated) latestBinding.current.onShotUpdate?.(update)
+            for (const update of ev.run_updated) {
+              if (latestBinding.current.runId === update.run_id) {
+                latestBinding.current.onShotUpdate?.(update)
+              }
+            }
           }
-          if (ev.promoted_run_id) {
-            if (handoff) handoff.promotedRunId = ev.promoted_run_id
-            onPromotedRun?.(ev.promoted_run_id)
+          if (ev.promoted_run_id && handoff) {
+            handoff.promotedRunId = ev.promoted_run_id
           }
           if (ev.refresh_run) {
             if (handoff) handoff.needsRunRefresh = true
-            void latestBinding.current.refresh?.().catch(() => {})
+            const activeTarget = normalizeSessionTarget(handoff?.target ?? activeSessionTargetRef.current)
+            if (activeTarget.kind === 'workflow_run' && latestBinding.current.runId === activeTarget.run_id) {
+              void latestBinding.current.refresh?.().catch(() => {})
+            }
           }
           if (ev.refresh_library || ev.created_run_id) {
             if (handoff) handoff.needsLibraryRefresh = true
@@ -483,6 +685,28 @@ export function useAgentTimeline({
       return
     }
 
+    if (payload.phase === 'synced') {
+      const plan = planSyncedExchangeReaction(payload, shownRef.current)
+      lastRevisionRef.current = null
+      if (plan.reloadTimeline) {
+        void loadOnce({ skipSyncKick: plan.skipSyncKick, fromSynced: true })
+      } else {
+        if (plan.invalidateInitialized) initializedForKeyRef.current = ''
+        if (plan.markUnread) setUnread(true)
+        if (plan.refreshWorkspace) {
+          void useStore.getState().loadWf()
+          void useStore.getState().loadRounds()
+          void useStore.getState().refresh()
+          const sessTarget = normalizeSessionTarget(activeSessionTargetRef.current)
+          if (sessTarget.kind === 'workflow_run' && latestBinding.current.runId === sessTarget.run_id) {
+            void latestBinding.current.refresh?.().catch(() => undefined)
+          }
+        }
+      }
+      if (plan.reloadSessions) void reloadSessions()
+      return
+    }
+
     // Terminal phase: done / error / stopped
     const rawRow = payload.exchange
     if (!rawRow || rawRow.background) return
@@ -503,7 +727,11 @@ export function useAgentTimeline({
       dispatch({ type: 'UPDATE_PROPOSAL', proposal })
       publishProposalStatus(proposal)
     }
-    for (const update of updates) latestBinding.current.onShotUpdate?.(update)
+    for (const update of updates) {
+      if (latestBinding.current.runId === update.run_id) {
+        latestBinding.current.onShotUpdate?.(update)
+      }
+    }
     if (done?.operations?.length) {
       rememberOperations(done.operations)
     } else if (exchangeOperationIds(rawRow).some(id => !operationRef.current.some(op => op.operation_id === id))) {
@@ -570,7 +798,6 @@ export function useAgentTimeline({
     }
 
     if (!shownRef.current.open || shownRef.current.tab !== 'chat') setUnread(true)
-    if (shownRef.current.preview) setPreview(prev => (prev ? { ...prev, hadNewReply: true } : prev))
     if (shownRef.current.drawerOpen) void reloadSessions()
 
     enqueueReconcile(() => reconcileLiveSseTerminal({
@@ -583,12 +810,13 @@ export function useAgentTimeline({
       handoff,
       activeKeyRef,
       latestBinding,
-      stateRef,
+      activeSessionTargetRef,
       dispatch,
       handledRemoteEditors,
       toast,
+      onMaterializedDraft,
     }))
-  }, sseEnabled)
+  }, true)
 
   useStudioEvent('question', frame => {
     const q = frame.data
@@ -622,14 +850,34 @@ export function useAgentTimeline({
     publishProposalStatus(proposal)
   }, sseEnabled)
 
+  const prevHostConnectedRef = useRef(!!useStore.getState().dsh?.connected)
+  useStudioEvent('host', frame => {
+    const nowConnected = !!frame.data.connected
+    const wasConnected = prevHostConnectedRef.current
+    prevHostConnectedRef.current = nowConnected
+    const action = resolveHostReconnectAction({
+      wasConnected,
+      nowConnected,
+      sseEnabled,
+      shown: shownRef.current,
+    })
+    if (action === 'sync') {
+      triggerTimelineSync()
+    } else if (action === 'invalidate') {
+      lastRevisionRef.current = null
+      initializedForKeyRef.current = ''
+    }
+  }, true)
+
   useStudioReset(() => {
     lastRevisionRef.current = null
+    void reloadSessions()
     const hasActiveWork = shownRef.current.open
       || turnHandoffsRef.current.size > 0
       || stateRef.current.turn.phase !== 'idle'
       || stateRef.current.exchanges.some(row => row.state === 'working')
     if (hasActiveWork) {
-      void loadOnce(true)
+      void loadOnce({ fromReset: true })
     } else {
       initializedForKeyRef.current = ''
     }

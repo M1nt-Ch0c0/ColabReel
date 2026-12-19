@@ -2,12 +2,13 @@ import { Check, X } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from '../../api/client'
-import type { Proposal, RunShotUpdate, ShotConflict } from '../../api/types'
+import type { Proposal, RunShotUpdate, SessionTarget, ShotConflict } from '../../api/types'
 import { applyAssistantComposerPrompt, assistantComposerPrompt, useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring } from '../../ui/motion'
 import { AGENT_COPY as C, errorCopy, shotLabel, type ProposalField, type ProposalState } from './agentCopy'
 import { ConflictBar, type ConflictKind } from './ConflictBar'
 import { proposalDiff } from './proposalDiff'
+import { doesProposalMatchStage, proposalTarget, resolveTargetLabel } from './agent/sessionTarget'
 import { getRunSaveToastSeq } from './workspace/useRunSaveQueue'
 
 const proposalUpdates = new EventTarget()
@@ -56,6 +57,8 @@ interface ProposalCardProps {
   disabled?: boolean
   animateEntry?: boolean
   undoable: boolean
+  targetMismatchLabel?: string
+  onGoToTarget?: () => void
   onApply: () => void
   onReject: () => void
   onUndo: () => void
@@ -122,6 +125,7 @@ function ShotDiff({ shot, expanded, multiple, measureBefore, measureAfter }: {
 
 export function ProposalCard({
   variant, field, shots, refs, state, conflict, disabled, animateEntry = true, undoable,
+  targetMismatchLabel, onGoToTarget,
   onApply, onReject, onUndo, onRegenerate, onKeep, onDismiss,
 }: ProposalCardProps) {
   const reduce = useReducedMotion()
@@ -136,10 +140,12 @@ export function ProposalCard({
   const collapsed = applied || state === 'undone' || state === 'rejected'
   const [closed, setClosed] = useState(collapsed)
   const hasAppliedControls = undoable || (variant === 'inline' && !!onDismiss)
-  const footer = conflict ? null : pending ? 'pending'
-    : (applied && hasAppliedControls) ? 'applied'
-    : state === 'expired' ? 'expired'
-    : state === 'undone' && variant === 'inline' && onDismiss ? 'undone' : null
+  const mismatchGuard = !!targetMismatchLabel && !!onGoToTarget && (pending || (applied && undoable))
+  const footer = mismatchGuard ? 'mismatch'
+    : conflict ? null : pending ? 'pending'
+      : (applied && hasAppliedControls) ? 'applied'
+      : state === 'expired' ? 'expired'
+      : state === 'undone' && variant === 'inline' && onDismiss ? 'undone' : null
   const heightTransition = reduce ? instant : expand
 
   return (
@@ -246,7 +252,7 @@ export function ProposalCard({
           )}
         </motion.div>
         <AnimatePresence initial={false}>
-          {conflict && <ConflictBar key="conflict" conflict={conflict} onRegenerate={onRegenerate} onKeep={onKeep} disabled={disabled} />}
+          {!mismatchGuard && conflict && <ConflictBar key="conflict" conflict={conflict} onRegenerate={onRegenerate} onKeep={onKeep} disabled={disabled} />}
         </AnimatePresence>
         <AnimatePresence mode="wait" initial={false}>
           {footer && (
@@ -259,7 +265,15 @@ export function ProposalCard({
               exit={reduce ? { opacity: 0 } : { opacity: 0, y: -4, transition: quick }}
               transition={reduce ? instant : fade}
             >
-              {pending && (
+              {footer === 'mismatch' && targetMismatchLabel && onGoToTarget && (
+                <div className="proposal-target-guard">
+                  <span data-user-content="">{C.proposal.targetMismatch(targetMismatchLabel)}</span>
+                  <button type="button" className="btn sm primary" onClick={onGoToTarget}>
+                    {C.proposal.goToTarget}
+                  </button>
+                </div>
+              )}
+              {footer === 'pending' && (
                 <>
                   <button className="btn sm ghost" disabled={disabled || state === 'applying'} onClick={onReject}>
                     {C.proposal.reject}
@@ -278,13 +292,13 @@ export function ProposalCard({
                   </button>
                 </>
               )}
-              {applied && undoable && (
+              {footer === 'applied' && undoable && (
                 <button className="btn sm ghost" disabled={disabled || state === 'undoing'} onClick={onUndo}>
                   {state === 'undoing' && <span className="spinner" />}
                   {C.proposal.undo}
                 </button>
               )}
-              {(applied || footer === 'undone') && variant === 'inline' && onDismiss && (
+              {(footer === 'applied' || footer === 'undone') && variant === 'inline' && onDismiss && (
                 <button className="iconbtn sm" aria-label={C.proposal.dismiss} onClick={onDismiss} disabled={state === 'undoing'}>
                   <X size={14} />
                 </button>
@@ -309,21 +323,24 @@ function conflictNumbers(proposal: Proposal, conflicts: readonly ShotConflict[])
 }
 
 export function WorkflowProposal({
-  proposal, variant, changed, disabled, animateEntry, beforeWrite, onChange, onUpdate,
-  onDismiss, onRegenerateComposer,
+  proposal, variant, stageTarget, changed, disabled, animateEntry, beforeWrite, onChange, onUpdate,
+  onDismiss, onRegenerateComposer, onGoToTarget,
 }: {
   proposal: Proposal
   variant: 'panel' | 'inline'
+  stageTarget?: SessionTarget
   changed?: boolean
   disabled?: boolean
   animateEntry?: boolean
-  beforeWrite?: () => Promise<boolean>
+  beforeWrite?: (runId?: string) => Promise<boolean>
   onChange: (proposal: Proposal) => void
   onUpdate: (update: RunShotUpdate, output: Record<string, unknown>) => void
   onDismiss: () => void
   onRegenerateComposer?: () => void
+  onGoToTarget?: (target: SessionTarget) => void
 }) {
   const toast = useStore(s => s.toast)
+  const wfRuns = useStore(s => s.wfData?.runs)
   const [busy, setBusy] = useState<'applying' | 'undoing' | 'other'>()
   const [status, setStatus] = useState<ConflictKind>()
   const [hideConflict, setHideConflict] = useState(false)
@@ -340,6 +357,15 @@ export function WorkflowProposal({
     return () => proposalUpdates.removeEventListener(proposal.proposal_id, receive)
   }, [proposal, onChange])
 
+  const pTarget = proposalTarget(proposal)
+  const targetMismatch = variant === 'panel'
+    && !!stageTarget
+    && pTarget.kind !== 'none'
+    && !doesProposalMatchStage(proposal, stageTarget)
+  const targetMismatchLabel = targetMismatch
+    ? resolveTargetLabel(pTarget, { wfRuns })
+    : undefined
+
   const locked = disabled || !!busy
   const conflicts = proposal.target.conflicts ?? []
   const nums = conflictNumbers(proposal, conflicts)
@@ -353,7 +379,7 @@ export function WorkflowProposal({
   async function ready() {
     if (!beforeWrite) return true
     const toastSeqBefore = getRunSaveToastSeq()
-    if (!(await beforeWrite())) {
+    if (!(await beforeWrite(proposal.run_id ?? undefined))) {
       if (getRunSaveToastSeq() === toastSeqBefore) {
         toast(C.agent.unsaved, 'err')
       }
@@ -380,6 +406,10 @@ export function WorkflowProposal({
 
   async function undo(id: string) {
     if (!id) return
+    if (targetMismatch) {
+      toast(C.agent.context.mismatchAction, 'err')
+      return
+    }
     await withLock('undoing', async () => {
       try {
         if (!(await ready())) return
@@ -393,7 +423,6 @@ export function WorkflowProposal({
             toast(C.toast.undoBlocked, 'err')
             return
           }
-          // Request server undo BEFORE mutating the local composer draft.
           const result = await api.wf.undoComposer(id, current)
           const latest = assistantComposerPrompt()
           const latestRevision = useStore.getState().draftRevision
@@ -424,6 +453,10 @@ export function WorkflowProposal({
   }
 
   async function apply() {
+    if (targetMismatch) {
+      toast(C.agent.context.mismatchAction, 'err')
+      return
+    }
     await withLock('applying', async () => {
       try {
         if (!(await ready())) return
@@ -438,7 +471,6 @@ export function WorkflowProposal({
             setStatus({ kind: 'changed' })
             return
           }
-          // Call server apply BEFORE mutating the local composer draft.
           const result = await api.wf.applyComposer(proposal.proposal_id, current)
           const latest = assistantComposerPrompt()
           const latestRevision = useStore.getState().draftRevision
@@ -450,7 +482,6 @@ export function WorkflowProposal({
               || latestRevision !== baseRevision
               || !applyAssistantComposerPrompt(current, after)
             ) {
-              // Local draft changed while applyComposer was in flight — revert remote proposal so server and local never diverge.
               if (result.proposal.undo_id) {
                 try {
                   const reverted = await api.wf.undoComposer(result.proposal.undo_id, {
@@ -565,6 +596,8 @@ export function WorkflowProposal({
       disabled={locked}
       undoable={!!proposal.undo_id}
       animateEntry={animateEntry}
+      targetMismatchLabel={targetMismatchLabel}
+      onGoToTarget={onGoToTarget && targetMismatch ? () => onGoToTarget(pTarget) : undefined}
       onApply={() => void apply()}
       onReject={() => void reject()}
       onUndo={() => { if (proposal.undo_id) void undo(proposal.undo_id) }}

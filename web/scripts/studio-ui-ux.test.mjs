@@ -188,16 +188,17 @@ describe('#101 topbar Colab pill dedupes grabbing and preserves balance / burn r
 })
 
 describe('#102 useComposerBridge SSE push discipline and hidden-tab safety', () => {
-  test('suspends when hidden, keeps zero idle timers, wakes on open/edit, respects retry_after_ms, skips hidden in-flight patches', async () => {
+  test('suspends when hidden, keeps zero idle timers, wakes on open/edit, respects retry_after_ms, skips hidden in-flight patches, and filters SSE by stage key', async () => {
     resetStore()
-    const origSync = clientMod.api.wf.syncComposer
+    const eventsMod = await vite.ssrLoadModule('/src/api/events.ts')
+    const origSync = clientMod.api.wf.syncStageComposer
     const calls = []
     let nextReply = () => ({ needs_snapshot: false, patch: null, conflict: false })
-    clientMod.api.wf.syncComposer = async (key, body) => { calls.push({ key, body }); return nextReply(body) }
+    clientMod.api.wf.syncStageComposer = async body => { calls.push({ body }); return nextReply(body) }
 
     try {
       mockHidden = true
-      const stop = bridgeMod.startComposerBridge('scope-1', 'image')
+      const stop = bridgeMod.startComposerBridge('image')
       await flush()
       assert.equal(calls.length, 0)
       assert.equal(timers.size, 0)
@@ -207,6 +208,7 @@ describe('#102 useComposerBridge SSE push discipline and hidden-tab safety', () 
       assert.equal(nextDelay(), 0)
       await fireAllTimers()
       assert.equal(calls.length, 1)
+      assert.equal(calls[0].body.workspace, 'image')
       assert.equal(timers.size, 0, 'idle composer bridge must not schedule periodic polling timers')
 
       storeMod.useStore.getState().setAssistantOpen(true)
@@ -268,9 +270,38 @@ describe('#102 useComposerBridge SSE push discipline and hidden-tab safety', () 
       await flush()
       assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset-3')
       assert.equal(nextDelay(), 0)
+      await fireAllTimers()
+
+      // Stage-keyed SSE composer frames: composer:video is ignored on image workspace, composer:image applies!
+      const sseListeners = eventsMod.studioEvents.topicListeners?.get('composer')
+      assert.ok(sseListeners && sseListeners.size > 0, 'bridge must subscribe to composer SSE topic')
+      const curRev = storeMod.useStore.getState().draftRevision
+      for (const fn of [...sseListeners]) {
+        fn({
+          seq: 901, topic: 'composer', key: 'composer:video', ts: 1,
+          data: {
+            session_key: 'composer:video', workspace: 'video', revision: 'c'.repeat(32),
+            patch: { workspace: 'image', base_revision: curRev, revision: 'c'.repeat(32), changes: { prompt: 'wrong-stage' } },
+          },
+        })
+      }
+      await flush()
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sunset-3')
+      for (const fn of [...sseListeners]) {
+        fn({
+          seq: 902, topic: 'composer', key: 'composer:image', ts: 2,
+          data: {
+            session_key: 'composer:image', workspace: 'image', revision: 'd'.repeat(32),
+            patch: { workspace: 'image', base_revision: curRev, revision: 'd'.repeat(32), changes: { prompt: 'sse-stage-applied' } },
+          },
+        })
+      }
+      await flush()
+      assert.equal(storeMod.useStore.getState().draft.prompt, 'sse-stage-applied')
+      assert.equal(storeMod.useStore.getState().draftRevision, 'd'.repeat(32))
       stop()
     } finally {
-      clientMod.api.wf.syncComposer = origSync
+      clientMod.api.wf.syncStageComposer = origSync
     }
   })
 })

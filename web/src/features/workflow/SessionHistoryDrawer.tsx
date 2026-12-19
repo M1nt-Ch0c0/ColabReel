@@ -1,23 +1,24 @@
 import { ChevronLeft, CircleAlert, SquarePen, Trash2 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import type { AgentSession } from '../../api/types'
+import type { AgentSession, SessionTarget } from '../../api/types'
 import { cx } from '../../lib/util'
+import { useStore } from '../../store/store'
 import { expand, fade, instant, quick, spring } from '../../ui/motion'
 import { AGENT_COPY as C, relativeTime, sessionGroup, type SessionGroupKey } from './agentCopy'
 import { plainSnippet } from './agent/plainSnippet'
+import { resolveTargetLabel, sameSessionTarget } from './agent/sessionTarget'
 
 export interface PendingAction {
-  kind: 'switch' | 'new' | 'clear' | 'delete'
+  kind: 'clear' | 'delete'
   key?: string
-  session?: AgentSession
 }
 
 export interface SessionHistoryDrawerProps {
   id: string
   open: boolean
   backLabel?: string
-  scopeKey: string
+  stageTarget: SessionTarget
   activeKey: string
   sessions: AgentSession[] | null
   failed: boolean
@@ -34,10 +35,12 @@ export interface SessionHistoryDrawerProps {
 const GROUP_ORDER: readonly SessionGroupKey[] = ['today', 'yesterday', 'week', 'older']
 
 export function SessionHistoryDrawer({
-  id, open, backLabel, scopeKey, activeKey, sessions, failed, pending,
+  id, open, backLabel, stageTarget, activeKey, sessions, failed, pending,
   onRetry, onClose, onNew, onOpen, onDelete, onConfirmPending, onCancelPending,
 }: SessionHistoryDrawerProps) {
   const reduce = useReducedMotion()
+  const wfRuns = useStore(s => s.wfData?.runs)
+  const wfDraft = useStore(s => s.wfDraft)
   const [filterScope, setFilterScope] = useState<'all' | 'here'>('all')
   const [search, setSearch] = useState('')
   const [highlightIndex, setHighlightIndex] = useState(0)
@@ -76,14 +79,16 @@ export function SessionHistoryDrawer({
 
   const filtered = useMemo(() => {
     const list = (sessions ?? []).filter(s => !s.background)
-    const byScope = filterScope === 'here' ? list.filter(s => s.scope === scopeKey) : list
+    const byTarget = filterScope === 'here'
+      ? list.filter(s => sameSessionTarget(s.target, stageTarget))
+      : list
     const q = search.trim().toLowerCase()
-    if (!q) return byScope
-    return byScope.filter(s =>
+    if (!q) return byTarget
+    return byTarget.filter(s =>
       (s.title || '').toLowerCase().includes(q)
       || (previewByKey.get(s.key) || '').toLowerCase().includes(q),
     )
-  }, [sessions, filterScope, scopeKey, search, previewByKey])
+  }, [sessions, filterScope, stageTarget, search, previewByKey])
 
   const grouped = useMemo(() => {
     const nowMs = Date.now()
@@ -277,7 +282,11 @@ export function SessionHistoryDrawer({
                     const isHighlighted = idx === highlightIndex
                     const title = s.title || C.agent.session.untitled
                     const previewText = previewByKey.get(s.key) || ''
-                    const wsLabel = C.agent.session.workspace[s.workspace ?? 'workflow']
+                    const targetLabel = resolveTargetLabel(s.target, {
+                      session: s,
+                      wfRuns,
+                      wfDraft,
+                    }, { withWorkflowPrefix: s.target.kind === 'workflow_run' })
                     const isConfirming = confirmDeleteKey === s.key
                     return (
                       <motion.li
@@ -332,9 +341,10 @@ export function SessionHistoryDrawer({
                                   {s.running && <span className="dot busy" />}
                                   <b data-user-content="">{title}</b>
                                   {isActive && <span className="tag run">{C.agent.session.current}</span>}
+                                  {s.running && <span className="tag run">{C.agent.session.running}</span>}
                                 </div>
                                 <div className="agent-session-meta">
-                                  <span className="tag">{wsLabel}</span>
+                                  <span className="tag" data-user-content={s.target.kind === 'workflow_run' ? '' : undefined}>{targetLabel}</span>
                                   <span>·</span>
                                   <span>{relativeTime(s.updated_at)}</span>
                                   <span>·</span>

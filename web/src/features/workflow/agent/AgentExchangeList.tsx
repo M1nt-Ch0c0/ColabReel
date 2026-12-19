@@ -1,6 +1,6 @@
 import { ChevronRight, Sparkles, X } from 'lucide-react'
 import type {
-  AgentCommandCall, AgentRunRequest, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate,
+  AgentCommandCall, AgentRunRequest, ChatImage, DshStatus, Operation, Proposal, RunShotUpdate, SessionTarget,
 } from '../../../api/types'
 import { AGENT_COPY as C, type ErrorAction, type Suggestion } from '../agentCopy'
 import { AgentConnectGuide } from '../AgentConnectGuide'
@@ -8,7 +8,7 @@ import { OperationCard } from '../OperationCard'
 import type { SlashCommand } from '../slashCommands'
 import { exchangeOperationIds } from './agentHistory'
 import { AgentExchangeRow } from './AgentExchangeRow'
-import type { AgentBinding, Exchange, PreviewState } from './agentTypes'
+import type { AgentBinding, Exchange } from './agentTypes'
 
 interface AgentExchangeListProps {
   conversationReady: boolean
@@ -18,8 +18,6 @@ interface AgentExchangeListProps {
   trailingUnownedOperations: readonly Operation[]
   operationsById: ReadonlyMap<string, Operation>
   operationOwners: ReadonlyMap<string, string>
-  carriedIdSet: ReadonlySet<string>
-  preview: PreviewState | null
   dsh: DshStatus | null
   connected: boolean
   hostHealthySeq: number
@@ -32,6 +30,8 @@ interface AgentExchangeListProps {
   activeKey: string
   activeToken: string
   binding: AgentBinding
+  sessionTarget: SessionTarget
+  stageTarget: SessionTarget
   locked: boolean
   busy: boolean
   stopping: boolean
@@ -40,7 +40,7 @@ interface AgentExchangeListProps {
   onRetryConnect: () => void
   onFillSuggestion: (prompt: string) => void
   onCloseHelpNote: () => void
-  onBeforeWrite: () => Promise<boolean>
+  onBeforeWrite: (runId?: string) => Promise<boolean>
   onShotUpdate: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   onUpdateProposal: (proposal: Proposal) => void
   onDismissProposal: (exchangeId: string, proposalId: string) => void
@@ -50,28 +50,29 @@ interface AgentExchangeListProps {
   onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
   onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
-  onRunAction: (action: AgentRunRequest) => void
+  onRunAction: (action: AgentRunRequest, item: Exchange) => void
   onOpenRun: (runId: string) => void
+  onGoToTarget: (target: SessionTarget) => void
 }
 
 export function AgentExchangeList({
   conversationReady, displayExchanges, displayOperations,
   leadingUnownedOperations, trailingUnownedOperations,
-  operationsById, operationOwners, carriedIdSet,
-  preview, dsh, connected, hostHealthySeq, hostDisconnectWatermark, retryingConnect, emptyHeading, choices,
-  helpNote, commands, activeKey, activeToken, binding, locked, busy, stopping, syncStalled,
+  operationsById, operationOwners,
+  dsh, connected, hostHealthySeq, hostDisconnectWatermark, retryingConnect, emptyHeading, choices,
+  helpNote, commands, activeKey, activeToken, binding, sessionTarget, stageTarget,
+  locked, busy, stopping, syncStalled,
   onOpenHostSettings, onRetryConnect, onFillSuggestion, onCloseHelpNote,
   onBeforeWrite, onShotUpdate, onUpdateProposal, onDismissProposal,
   onUpdateOperation, onRefreshOperations, onAmend, onResend, onErrorAction,
-  onApplyRecoveredEditor, onRunAction, onOpenRun,
+  onApplyRecoveredEditor, onRunAction, onOpenRun, onGoToTarget,
 }: AgentExchangeListProps) {
   const chat = C.agent
-  const isPreview = !!preview
 
   return (
     <>
       {conversationReady && !displayExchanges.length && !displayOperations.length && (
-        !preview && dsh !== null && !connected ? (
+        dsh !== null && !connected ? (
           <AgentConnectGuide
             onOpenSettings={onOpenHostSettings}
             onRetry={onRetryConnect}
@@ -87,7 +88,7 @@ export function AgentExchangeList({
               <button
                 type="button"
                 key={item.label}
-                disabled={locked || isPreview}
+                disabled={locked}
                 onClick={() => onFillSuggestion(item.prompt)}
               >
                 <span>{item.label}</span>
@@ -104,7 +105,7 @@ export function AgentExchangeList({
             operation={op}
             update={onUpdateOperation}
             animateEntry={false}
-            disabled={isPreview || locked || !connected}
+            disabled={locked || !connected}
             reconciling={!syncStalled}
             onRefresh={onRefreshOperations}
           />
@@ -116,19 +117,17 @@ export function AgentExchangeList({
           const operation = operationsById.get(id)
           return operationOwners.get(id) === item.id && operation ? [operation] : []
         })
-        const imageSessionKey = preview?.session.key
-          ?? (carriedIdSet.has(item.id) && binding.carriedChat?.fromKey ? binding.carriedChat.fromKey : activeKey)
 
         return (
           <AgentExchangeRow
             key={item.id}
             item={item}
-            imageSessionKey={imageSessionKey}
             activeKey={activeKey}
             activeToken={activeToken}
             binding={binding}
+            sessionTarget={sessionTarget}
+            stageTarget={stageTarget}
             ownedOperations={ownedOperations}
-            preview={isPreview}
             locked={locked}
             connected={connected}
             hostHealthySeq={hostHealthySeq}
@@ -148,6 +147,7 @@ export function AgentExchangeList({
             onApplyRecoveredEditor={onApplyRecoveredEditor}
             onRunAction={onRunAction}
             onOpenRun={onOpenRun}
+            onGoToTarget={onGoToTarget}
           />
         )
       })}
@@ -158,14 +158,14 @@ export function AgentExchangeList({
             operation={op}
             update={onUpdateOperation}
             animateEntry={false}
-            disabled={isPreview || locked || !connected}
+            disabled={locked || !connected}
             reconciling={!syncStalled}
             onRefresh={onRefreshOperations}
           />
         </div>
       ))}
 
-      {helpNote && !preview && (
+      {helpNote && (
         <div className="agent-note">
           <div className="agent-note-head">
             <b>{chat.note.helpTitle}</b>

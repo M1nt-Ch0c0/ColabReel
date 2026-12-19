@@ -9,7 +9,7 @@ import { api, media } from '../../api/client'
 import type { ComfyPreset, StudioPreset } from '../../api/types'
 import { cx, mp, ratio, rid } from '../../lib/util'
 import { dedupeImageModelOptions, describeDiffusersModel, DIFFUSERS_MODEL_GUIDE, DIFFUSERS_MODEL_PLACEHOLDER, supportsGgufModel } from '../../lib/modelHint'
-import { assistantComposerScope, comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
+import { comfyDraftFields, comfyPayload, isGrabbing, needsGpuGrab, useStore } from '../../store/store'
 import { instant, quick } from '../../ui/motion'
 import { roundHalfToEven } from '../../ui/NumericInput'
 import { Field, Seg, Slider, Toggle } from '../../ui/Overlay'
@@ -22,10 +22,6 @@ import { AutoOffloadBadge, OffloadField } from '../../ui/OffloadField'
 import { LoraField } from '../../ui/LoraField'
 import { useDismissiblePopover } from '../../ui/useDismissiblePopover'
 import type { Draft } from '../../store/store'
-import { WorkflowAgent } from '../workflow/WorkflowAgent'
-import { commitRemoteWorkflowRun } from '../workflow/workspace/useRunSaveQueue'
-import { AGENT_COPY as C } from '../workflow/agentCopy'
-import '../workflow/workbench.css'
 import './composer.css'
 
 const REF_TASKS: [Draft['videoTask'], string][] = [
@@ -55,30 +51,7 @@ function PopoverPanel({ className, contentRef, children }: {
   )
 }
 
-function ComposerAssistant({ workspace, scope }: { workspace: 'image' | 'video'; scope: string }) {
-  const open = useStore(s => s.assistantOpen)
-  const setOpen = useStore(s => s.setAssistantOpen)
-  const locked = useStore(s => !!s.sheet)
-  const label = C.agent.workspace[workspace]
-  return <WorkflowAgent binding={{
-    editor: { topic: '', workflow: { id: '', name: label, description: '', steps: [] } },
-    workspace, composerScope: scope, locked,
-    apply: async next => next,
-    openRun: async id => {
-      try {
-        const { run } = await api.wf.run(id)
-        commitRemoteWorkflowRun(run, { force: true })
-        useStore.getState().setWorkspace('workflow')
-      } catch (e) {
-        useStore.getState().toast(e instanceof Error ? e.message : '打开工作流失败', 'err')
-      }
-    },
-    run: () => {},
-  }} selected="" clearSelection={() => {}} open={open} setOpen={setOpen} />
-}
-
 export function Composer() {
-  const [scope] = useState(assistantComposerScope)
   const ws = useStore(s => s.workspace)
   const draft = useStore(s => s.draft)
   const patch = useStore(s => s.patchDraft)
@@ -154,7 +127,6 @@ export function Composer() {
       const editing = !video && (!!mask || draft.useRef || draft.chain)
       await useStore.getState().loadDsh()
       const r = await api.rewrite({
-        composer_scope: scope,
         text: draft.idea.trim(), mode: video ? 'video' : 'image', workflow: draft.workflow, num_frames: draft.frames,
         video_task: videoTask,
         edit_source_id: mask ? mask.source_id : undefined,
@@ -327,7 +299,6 @@ export function Composer() {
         </div>
       </footer>
       {savingPreset && <NamePrompt title="保存为预设" placeholder="例如：人像 2:3 精细" onClose={() => setSavingPreset(false)} onSubmit={savePreset} />}
-      <ComposerAssistant workspace={video ? 'video' : 'image'} scope={scope} />
       <ResizeHandle panel="composer" edge="right" label="调整创作参数侧边栏宽度" />
     </aside>
   )

@@ -77,82 +77,78 @@ def test_harness_store_sanitizes_preview_on_write_and_legacy_read(tmp_path):
 # #107-be & #108-be — Draft promotion, single-active invariant, R1-02/R1-03, >40 runs title
 
 
-def test_migrate_scope_single_active_and_key_isolation(tmp_path):
+def test_promote_draft_targets_and_global_session_isolation(tmp_path):
     with local_runtime(tmp_path) as rt:
         store = rt.harness_store
         draft, run_id, other_run = "wr_" + "a" * 32, "wr_" + "b" * 32, "wr_" + "c" * 32
-        s_draft = store.touch_session(draft, scope=draft, workspace="workflow", title="草稿", preview="首轮", increment_count=True)
-        store.touch_session(run_id, scope=run_id, workspace="workflow", run_id=run_id, title="旧会话", preview="旧")
-        other = store.create_session(scope=other_run, workspace="workflow", run_id=other_run, title="别处")
+        s_draft = store.create_session(target_kind="workflow_draft", target_id=draft, title="草稿")
+        assert s_draft["key"].startswith("as_") and s_draft["active"] is False
+        other = store.create_session(target_kind="workflow_run", target_id=other_run, title="别处")
 
-        migrated = store.migrate_scope_run_id(draft, run_id, active_key=s_draft["key"], title="草稿")
-        assert migrated["key"] == draft and migrated["scope"] == run_id and migrated["run_id"] == run_id and migrated["active"] is True
+        promoted = store.promote_draft_target(draft, run_id)
+        assert len(promoted) == 1
+        assert promoted[0]["key"] == s_draft["key"]
+        assert promoted[0]["target"] == {"kind": "workflow_run", "run_id": run_id}
+        assert promoted[0]["run_id"] == run_id
+        assert promoted[0]["active"] is False
 
-        # Exactly one active session in run_id scope.
-        run_sessions = store.list_sessions(limit=20, scope=run_id)
-        assert sum(1 for item in run_sessions if item["active"]) == 1
-
-        # Creating/prompting under the vacated draft scope never hijacks the migrated key in run_id.
-        new_draft_sess = store.create_session(scope=draft, workspace="workflow", title="新草稿")
-        assert new_draft_sess["key"] != draft and new_draft_sess["scope"] == draft
-        assert store.get_session(draft)["scope"] == run_id
-        assert store.prompt_session(draft, "workflow", None) == new_draft_sess["key"]
-
-        # Unrelated scope cannot be hijacked by preferred_key or migrate_scope_run_id.
-        with pytest.raises(HarnessError) as bad_pref:
-            store.create_session(scope=draft, preferred_key=other["key"])
-        assert bad_pref.value.code == "invalid_argument"
-        store.migrate_scope_run_id(draft, run_id, active_key=other["key"])
-        assert store.get_session(other["key"])["scope"] == other_run
-
-        # R1-03: Direct-host arbitrary key is never inserted as a Studio session or allowed to deactivate active Studio rows.
-        assert store.migrate_scope_run_id("dsh-web-draft-1", run_id, active_key="dsh-web-draft-1") is None
-        assert store.get_session("dsh-web-draft-1") is None
-        assert sum(1 for item in store.list_sessions(limit=20, scope=run_id) if item["active"]) == 1
+        # Promoting draft does not touch unrelated sessions.
+        assert store.get_session(other["key"])["target"] == {"kind": "workflow_run", "run_id": other_run}
+        # Re-creating a session for the vacated draft mints a fresh immutable as_* key.
+        new_draft = store.create_session(target_kind="workflow_draft", target_id=draft, title="新草稿")
+        assert new_draft["key"].startswith("as_") and new_draft["key"] != s_draft["key"]
+        assert store.get_session(s_draft["key"])["target"] == {"kind": "workflow_run", "run_id": run_id}
 
 
-def test_delete_run_preserves_migrated_conversation_owned_by_other_run(tmp_path):
+def test_delete_run_detaches_interactive_sessions_and_deletes_background_only(tmp_path):
     with local_runtime(tmp_path) as rt:
         run_a = rt.workflows.create_run({"topic": "A", "workflow": _wf("工作流A"), "request_id": "a" * 32})
         run_b = rt.workflows.create_run({"topic": "B", "workflow": _wf("工作流B"), "request_id": "b" * 32})
         rid_a, rid_b = run_a["id"], run_b["id"]
-        rt.harness_store.touch_session(rid_a, scope=rid_a, workspace="workflow", title="草稿A", preview="首轮")
-        copilot._remember(tmp_path, rid_a, {"id": "e1", "user": "hi", "answer": "ok", "state": "done", "tools": []})
-        rt.harness_store.migrate_scope_run_id(rid_a, rid_b, active_key=rid_a, title="草稿A")
-        own_a = rt.harness_store.create_session(scope=rid_a, workspace="workflow", run_id=rid_a, title="A专属")["key"]
-        copilot._remember(tmp_path, own_a, {"id": "e2", "user": "a", "answer": "a", "state": "done", "tools": []})
+        sess_a = rt.harness_store.create_session(target_kind="workflow_run", target_id=rid_a, title="交互A")
+        sess_b = rt.harness_store.create_session(target_kind="workflow_run", target_id=rid_b, title="交互B")
+        bg_a = rt.harness_store.create_session(scope=rid_a, workspace="workflow", run_id=rid_a, title="后台A", background=True)
+        copilot._remember(tmp_path, sess_a["key"], {"id": "e1", "user": "hi", "answer": "ok", "state": "done", "tools": []})
+        copilot._remember(tmp_path, bg_a["key"], {"id": "e2", "user": "bg", "answer": "done", "state": "done", "tools": [], "background": True})
         forgotten: list[str] = []
         with patch.object(rt.dsh, "forget", side_effect=forgotten.append), serving(create_app(services=rt)) as base:
             hdr = {"Authorization": "Bearer fixture-token"}
             assert requests.delete(f"{base}/api/workflows/runs/{rid_a}", headers=hdr, timeout=10).status_code == 200
-            assert rid_a not in forgotten and own_a in forgotten
-            assert rt.harness_store.get_session(own_a) is None and copilot.recent_exchanges(tmp_path, own_a) == []
-            assert rt.harness_store.get_session(rid_a)["scope"] == rid_b
-            assert len(copilot.recent_exchanges(tmp_path, rid_a)) == 1
-            # Deleting run_b later cleans up the migrated rid_a conversation cleanly.
-            assert requests.delete(f"{base}/api/workflows/runs/{rid_b}", headers=hdr, timeout=10).status_code == 200
-            assert rid_a in forgotten and rt.harness_store.get_session(rid_a) is None
-            assert copilot.recent_exchanges(tmp_path, rid_a) == []
+            # Background session deleted & forgotten; interactive session detached to none with full history preserved!
+            assert bg_a["key"] in forgotten
+            assert sess_a["key"] not in forgotten and sess_b["key"] not in forgotten
+            assert rt.harness_store.get_session(bg_a["key"]) is None
+            assert copilot.recent_exchanges(tmp_path, bg_a["key"]) == []
+            detached = rt.harness_store.get_session(sess_a["key"])
+            assert detached is not None
+            assert detached["target"] == {"kind": "none"}
+            assert detached["run_id"] is None
+            assert len(copilot.recent_exchanges(tmp_path, sess_a["key"])) == 1
+            # Unrelated session targeting run_b remains untouched.
+            assert rt.harness_store.get_session(sess_b["key"])["target"] == {"kind": "workflow_run", "run_id": rid_b}
 
 
-def test_rebind_lease_scope_protects_both_scopes_and_draft_turn_promotion(tmp_path):
+def test_bind_lease_target_run_guards_run_deletion_and_draft_turn_promotion(tmp_path):
     sessions = copilot.HarnessSessions()
-    draft, run_id = "wr_" + "d" * 32, "wr_" + "e" * 32
-    lease = sessions.register_turn(draft, "1" * 32, threading.Event(), scope=draft, has_worker=True)
-    assert sessions.rebind_lease_scope(lease, run_id) is True
-    assert sessions.is_turn_active(draft) and sessions.is_turn_active(run_id)
-    for target in (draft, run_id):
-        with pytest.raises(HarnessError) as busy:
-            with sessions.deletion_guard([target]):
-                pass
-        assert busy.value.code == "session_busy"
-    # Rejects rebind into a scope currently under deletion_guard.
+    sess_key, run_id = "as_" + "d" * 32, "wr_" + "e" * 32
+    lease = sessions.register_turn(sess_key, "1" * 32, threading.Event(), has_worker=True)
+    assert sessions.bind_lease_target_run(lease, run_id) is True
+    assert sessions.is_turn_active(sess_key) and sessions.is_run_busy(run_id)
+    with pytest.raises(HarnessError) as busy_sess:
+        with sessions.deletion_guard([sess_key]):
+            pass
+    assert busy_sess.value.code == "session_busy"
+    with pytest.raises(HarnessError) as busy_run:
+        with sessions.run_deletion_guard(run_id):
+            pass
+    assert busy_run.value.code == "session_busy"
+    # Rejects bind into a run currently under run_deletion_guard.
     other = "wr_" + "f" * 32
-    with sessions.deletion_guard([other]):
-        assert sessions.rebind_lease_scope(lease, other) is False
+    with sessions.run_deletion_guard(other):
+        assert sessions.bind_lease_target_run(lease, other) is False
     sessions.clear_turn(lease)
 
-    # End-to-end draft turn promotes scope, emits open_run_id, and blocks subsequent draft_already_saved on as_* key.
+    # End-to-end draft turn promotes target in-place, emits open_run_id, and blocks draft_already_saved on draft target.
     with local_runtime(tmp_path) as rt:
         created_holder: list[str] = []
 
@@ -167,23 +163,32 @@ def test_rebind_lease_scope_protects_both_scopes_and_draft_turn_promotion(tmp_pa
             return "已创建并保存草稿。"
 
         with stateful_model(tmp_path, runtime=rt, turn_reply=reply) as (_, host):
-            draft_scope = "wr_" + "4" * 32
+            draft_id = "wr_" + "4" * 32
             sub_key = "as_" + "5" * 32
-            rt.harness_store.create_session(scope=draft_scope, workspace="workflow", preferred_key=sub_key, title="初始")
+            rt.harness_store.create_session(
+                preferred_key=sub_key,
+                target_kind="workflow_draft",
+                target_id=draft_id,
+                title="初始",
+            )
             ed = EditorTools(rt, {"topic": "", "workflow": _wf("草稿")}, scope=sub_key, workspace="workflow")
-            events = asyncio.run(_collect_turn(ed, "创建工作流", None, sub_key, "a" * 32, session_scope=draft_scope))
+            ed.target_kind = "workflow_draft"
+            ed.target_id = draft_id
+            events = asyncio.run(_collect_turn(ed, "创建工作流", None, sub_key, "a" * 32))
             done = events[-1]
             assert done["type"] == "done", done
             assert created_holder
             rid = created_holder[0]
             assert done["created_run_id"] == rid and done["open_run_id"] == rid
             row = rt.harness_store.get_session(sub_key)
-            assert row["scope"] == rid and row["run_id"] == rid and row["active"] is True
+            assert row["target"] == {"kind": "workflow_run", "run_id": rid} and row["run_id"] == rid
 
-            # Draft already saved check resolves scope_key (wr_*) even when conversation_key is as_*.
-            saved_draft = rt.workflows.create_run({"topic": "T", "workflow": _wf("已存"), "draft_id": "6" * 32})
+            # Draft already saved check resolves workflow_draft target_id even when conversation_key is as_*.
+            saved_draft = rt.workflows.create_run({"topic": "T", "workflow": _wf("已存"), "request_id": "6" * 32})
             ed_dup = EditorTools(rt, {"topic": "T", "workflow": _wf("已存")}, scope="as_" + "7" * 32, workspace="workflow")
-            dup_events = asyncio.run(_collect_turn(ed_dup, "继续", None, "as_" + "7" * 32, "b" * 32, session_scope=saved_draft["id"]))
+            ed_dup.target_kind = "workflow_draft"
+            ed_dup.target_id = saved_draft["id"]
+            dup_events = asyncio.run(_collect_turn(ed_dup, "继续", None, "as_" + "7" * 32, "b" * 32))
             assert dup_events[-1]["type"] == "error" and dup_events[-1]["code"] == "draft_already_saved"
 
 
@@ -244,9 +249,9 @@ def test_ws_reconnect_grace_reattaches_and_legacy_timeout_queues_stop(tmp_path):
 
             async def host_blip_and_resume():
                 async with websockets.connect(ws_uri) as ws1:
-                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.5.0"}))
+                    await ws1.send(json.dumps({"type": "hello", "token": token, "pid": 4242, "host_profile": "web", "plugin_version": "1.6.0"}))
                     ack1 = json.loads(await ws1.recv())
-                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.5.0"
+                    assert ack1["ok"] is True and ack1["min_plugin_version"] == "1.6.0"
                     req = json.loads(await ws1.recv())
                     req_id = req["req_id"]
                     await ws1.send(json.dumps({"type": "stream", "req_id": req_id, "event": {"type": "text_delta", "text": "前半段"}}))
@@ -407,8 +412,8 @@ def test_ws_already_succeeded_turn_survives_socket_replacement(tmp_path):
 
 
 def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplog):
-    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.4.0") and dsh_daemon.is_plugin_outdated("1.5.0-rc.1")
-    assert not dsh_daemon.is_plugin_outdated("1.5.0") and not dsh_daemon.is_plugin_outdated("2.0.0")
+    assert dsh_daemon.is_plugin_outdated("") and dsh_daemon.is_plugin_outdated("1.4.0") and dsh_daemon.is_plugin_outdated("1.5.0") and dsh_daemon.is_plugin_outdated("1.6.0-rc.1")
+    assert not dsh_daemon.is_plugin_outdated("1.6.0") and not dsh_daemon.is_plugin_outdated("2.0.0")
     assert not dsh_daemon.is_plugin_outdated("9" * 10000 + ".0.0")
     err_conn = dsh_daemon._turn_error("host_disconnected")
     assert err_conn.details["reason"] == "mid_turn_disconnect" and "没连上" not in err_conn.message
@@ -416,10 +421,11 @@ def test_semver_compat_warning_error_reasons_and_editor_recovery(tmp_path, caplo
         ed_off = EditorTools(rt, {"topic": "", "workflow": _wf()}, scope="wr_" + "1" * 32)
         ev_off = asyncio.run(_collect_turn(ed_off, "hi", None, None, "6" * 32))
         assert ev_off[-1]["code"] == "host_disconnected" and ev_off[-1]["reason"] == "host_disconnected"
-        with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt, plugin_version="1.4.0") as _:
+        with caplog.at_level("WARNING"), stateful_model(tmp_path, runtime=rt, plugin_version="1.5.0") as _:
             st = rt.dsh.status(wait=False)
-            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.5.0"
-            assert any("1.5.0" in rec.message for rec in caplog.records)
+            assert st["connected"] is True and st["ready"] is True
+            assert st["plugin_outdated"] is True and st["min_plugin_version"] == "1.6.0"
+            assert any("1.6.0" in rec.message for rec in caplog.records)
         # #111-be: Aborted turn preserves recoverable staged workflow edits + base_revision on AgentEventError & timeline.
         run = rt.workflows.create_run({"topic": "原题", "workflow": _wf("原名")})
         stale_rev = editor_revision(run)

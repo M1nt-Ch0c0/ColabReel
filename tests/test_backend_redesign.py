@@ -87,17 +87,31 @@ def test_hello_ack_system_prompt_skills_capabilities_and_3tier_context_note(tmp_
     assert all(isinstance(s["content"], str) and len(s["content"]) > 40 for s in skills)
 
     with local_runtime(tmp_path) as rt:
-        # Modern v1.5.0 plugin with dynamic_system_prompt=True receives system_prompt + skills in hello_ack.
+        # Modern v1.6.0 plugin with dynamic_system_prompt=True receives system_prompt + skills in hello_ack.
         with stateful_model(tmp_path, runtime=rt) as (_, backend):
             ack = backend.hello_ack
             assert ack["ok"] is True
-            assert ack["min_plugin_version"] == "1.5.0"
+            assert ack["min_plugin_version"] == "1.6.0"
             assert ack["system_prompt"] == prompt_text
             assert {s["name"] for s in ack["skills"]} == skill_names
             st = rt.dsh.status(wait=False)
             assert st["plugin_outdated"] is False
             assert st["capabilities"].get("dynamic_system_prompt") is True
             assert rt.dsh.has_capability("dynamic_system_prompt") is True
+
+        # Advisory v1.5.0 plugin STILL connects cleanly without session_sync (graceful degradation).
+        with stateful_model(
+            tmp_path,
+            runtime=rt,
+            plugin_version="1.5.0",
+            capabilities={"dynamic_system_prompt": True, "host_turn_stream": True, "session_sync": False},
+        ) as (_, legacy_backend):
+            assert legacy_backend.hello_ack["ok"] is True
+            assert legacy_backend.hello_ack["min_plugin_version"] == "1.6.0"
+            st15 = rt.dsh.status(wait=False)
+            assert st15["connected"] is True and st15["ready"] is True
+            assert st15["plugin_outdated"] is True
+            assert rt.dsh.has_capability("session_sync") is False
 
         # Compact dynamic context_note vs legacy fallback context_note.
         ed_wf = EditorTools(rt, {"topic": "港湾", "workflow": {"name": "港湾", "steps": []}}, scope="wr_" + "1" * 32, workspace="workflow")
@@ -280,10 +294,11 @@ def test_pending_question_recovery_and_error_path_composer_patch_preservation(tm
 
     with patch.dict("os.environ", {"QP_SECRET": str(secret), "QP_DSH_ENABLED": "0"}), serving(app) as base:
         rt = app.state.runtime
+        from draw_studio.workflows.composer_sessions import composer_stage_key
         scope = "cr_" + "b" * 32
         client_id = "c" * 32
         rev = "1" * 32
-        sync_composer(rt.harness_store, scope, client_id, rev, "image", {"mode": "image", "revision": rev, "prompt": "old"}, claim=True)
+        sync_composer(rt.harness_store, composer_stage_key("image"), client_id, rev, "image", {"mode": "image", "revision": rev, "prompt": "old"}, claim=True)
 
         # 1. Error-path composer_patch preservation: tool commits composer_patch, then turn fails with TimeoutError.
         ed = EditorTools(

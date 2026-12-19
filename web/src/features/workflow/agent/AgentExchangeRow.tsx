@@ -1,9 +1,9 @@
-import { Check, CircleAlert, Play, Workflow } from 'lucide-react'
+import { ArrowUpRight, Check, CircleAlert, Play, Workflow } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { Fragment, useCallback, useMemo, useState } from 'react'
 import { api } from '../../../api/client'
 import type {
-  AgentBlock, AgentCommandCall, AgentRunRequest, AgentTool, ChatImage, Operation, Proposal, RunShotUpdate,
+  AgentBlock, AgentCommandCall, AgentRunRequest, AgentTool, ChatImage, Operation, Proposal, RunShotUpdate, SessionTarget,
 } from '../../../api/types'
 import { useStore } from '../../../store/store'
 import { fade, instant, spring, springSmall } from '../../../ui/motion'
@@ -19,15 +19,16 @@ import { AgentErrorRow, getSecondaryEditorSaveError } from './AgentErrorRow'
 import { commandBubbleParts } from './agentHistory'
 import { AgentHostApprovalBanner, AgentPlanCard, AgentThinkingBlock } from './AgentProcessBlocks'
 import type { AgentBinding, Exchange } from './agentTypes'
+import { doesExchangeTargetMatchStage, normalizeSessionTarget } from './sessionTarget'
 
 interface AgentExchangeRowProps {
   item: Exchange
-  imageSessionKey: string
   activeKey: string
   activeToken: string
   binding: AgentBinding
+  sessionTarget: SessionTarget
+  stageTarget: SessionTarget
   ownedOperations: readonly Operation[]
-  preview: boolean
   locked: boolean
   connected: boolean
   hostHealthySeq: number
@@ -35,7 +36,7 @@ interface AgentExchangeRowProps {
   busy: boolean
   stopping: boolean
   syncStalled: boolean
-  onBeforeWrite: () => Promise<boolean>
+  onBeforeWrite: (runId?: string) => Promise<boolean>
   onShotUpdate: (update: RunShotUpdate, output?: Record<string, unknown>) => void
   onUpdateProposal: (proposal: Proposal) => void
   onDismissProposal: (exchangeId: string, proposalId: string) => void
@@ -45,8 +46,9 @@ interface AgentExchangeRowProps {
   onResend: (text: string, images?: ChatImage[], command?: AgentCommandCall) => void
   onErrorAction: (action: ErrorAction, item: Exchange) => void
   onApplyRecoveredEditor: (item: Exchange, forceOverwrite?: boolean) => Promise<void>
-  onRunAction: (action: AgentRunRequest) => void
+  onRunAction: (action: AgentRunRequest, item: Exchange) => void
   onOpenRun: (runId: string) => void
+  onGoToTarget: (target: SessionTarget) => void
 }
 
 type RenderGroup =
@@ -79,20 +81,26 @@ function groupBlocks(blocks: readonly AgentBlock[]): RenderGroup[] {
 }
 
 export function AgentExchangeRow({
-  item, imageSessionKey, activeKey, activeToken, binding, ownedOperations,
-  preview, locked, connected, hostHealthySeq, hostDisconnectWatermark, busy, stopping, syncStalled,
+  item, activeKey, activeToken, binding, sessionTarget, stageTarget, ownedOperations,
+  locked, connected, hostHealthySeq, hostDisconnectWatermark, busy, stopping, syncStalled,
   onBeforeWrite, onShotUpdate, onUpdateProposal, onDismissProposal,
   onUpdateOperation, onRefreshOperations, onAmend, onResend, onErrorAction,
-  onApplyRecoveredEditor, onRunAction, onOpenRun,
+  onApplyRecoveredEditor, onRunAction, onOpenRun, onGoToTarget,
 }: AgentExchangeRowProps) {
   const reduce = useReducedMotion()
   const rounds = useStore(s => s.rounds)
   const [applyingRecovered, setApplyingRecovered] = useState(false)
   const [confirmLegacyOverwrite, setConfirmLegacyOverwrite] = useState(false)
   const chat = C.agent
-  const fresh = item.fresh && !reduce && !preview
+  const fresh = item.fresh && !reduce
   const bubbleTransition = reduce ? instant : { ...spring, opacity: fade, scale: springSmall }
-  const action = preview ? null : item.action
+  const exchangeTarget = normalizeSessionTarget(item.target ?? sessionTarget)
+  const matchesStage = doesExchangeTargetMatchStage({
+    exchangeTarget: item.target,
+    sessionTarget,
+    stageTarget,
+  })
+  const action = matchesStage ? item.action : null
   const target = action?.step_id && binding.editor.workflow.steps.find(node => node.id === action.step_id && node.enabled)
   const cmdParts = commandBubbleParts(item.user, item.command)
   const secondarySaveError = getSecondaryEditorSaveError(item)
@@ -151,7 +159,6 @@ export function AgentExchangeRow({
   }, [blocks, proposalsById])
 
   const remainingQuestions = (item.questions ?? []).filter(q => !blockQuestionIds.has(q.request_id))
-  // When a turn emits multiple proposals inside blocks[], render them together as one ProposalGroup at the first proposal block.
   const coalesceProposalsInBlock = visibleProposals.length > 1 && firstVisibleProposalBlockIdx >= 0
   const remainingProposals = coalesceProposalsInBlock
     ? []
@@ -173,7 +180,7 @@ export function AgentExchangeRow({
         transition={bubbleTransition}
       >
         <ChatImages
-          session={imageSessionKey}
+          session={activeKey}
           entries={(item.attachments ?? []).map((image, index) => ({
             key: String(index),
             image,
@@ -239,7 +246,7 @@ export function AgentExchangeRow({
                 <AgentQuestionForm
                   key={`q-${block.request_id}`}
                   batch={latestBatch}
-                  disabled={preview || item.state !== 'working' || stopping || !connected}
+                  disabled={item.state !== 'working' || stopping || !connected}
                   onAnswer={answers => api.wf.answerQuestion(activeKey, { turn_id: item.id, request_id: block.request_id, answers })}
                 />
               )
@@ -268,13 +275,15 @@ export function AgentExchangeRow({
                   <Fragment key="prop-group">
                     <ProposalGroup
                       proposals={visibleProposals}
-                      animateEntry={!!item.fresh && !preview}
-                      disabled={preview || locked || !connected || busy || binding.status === 'running'}
+                      stageTarget={stageTarget}
+                      animateEntry={!!item.fresh}
+                      disabled={locked || !connected || busy || (matchesStage && binding.status === 'running')}
                       beforeWrite={onBeforeWrite}
                       onUpdate={onShotUpdate}
                       onChange={onUpdateProposal}
                       onRegenerateComposer={p => onResend(p.target.instruction, item.attachments)}
                       onDismiss={pid => onDismissProposal(item.id, pid)}
+                      onGoToTarget={onGoToTarget}
                     />
                   </Fragment>
                 )
@@ -283,13 +292,15 @@ export function AgentExchangeRow({
                 <Fragment key={`prop-${proposal.proposal_id}`}>
                   <ProposalGroup
                     proposals={[proposal]}
-                    animateEntry={!!item.fresh && !preview}
-                    disabled={preview || locked || !connected || busy || binding.status === 'running'}
+                    stageTarget={stageTarget}
+                    animateEntry={!!item.fresh}
+                    disabled={locked || !connected || busy || (matchesStage && binding.status === 'running')}
                     beforeWrite={onBeforeWrite}
                     onUpdate={onShotUpdate}
                     onChange={onUpdateProposal}
                     onRegenerateComposer={p => onResend(p.target.instruction, item.attachments)}
                     onDismiss={pid => onDismissProposal(item.id, pid)}
+                    onGoToTarget={onGoToTarget}
                   />
                 </Fragment>
               )
@@ -302,8 +313,8 @@ export function AgentExchangeRow({
                   key={`op-${operation.operation_id}`}
                   operation={operation}
                   update={onUpdateOperation}
-                  animateEntry={!!item.fresh && !preview}
-                  disabled={preview || locked || !connected}
+                  animateEntry={!!item.fresh}
+                  disabled={locked || !connected}
                   reconciling={!syncStalled}
                   onRefresh={onRefreshOperations}
                 />
@@ -316,7 +327,7 @@ export function AgentExchangeRow({
             <AgentQuestionForm
               key={batch.request_id}
               batch={batch}
-              disabled={preview || item.state !== 'working' || stopping || !connected}
+              disabled={item.state !== 'working' || stopping || !connected}
               onAnswer={answers => api.wf.answerQuestion(activeKey, { turn_id: item.id, request_id: batch.request_id, answers })}
             />
           ))}
@@ -341,7 +352,7 @@ export function AgentExchangeRow({
             <AgentQuestionForm
               key={batch.request_id}
               batch={batch}
-              disabled={preview || item.state !== 'working' || stopping || !connected}
+              disabled={item.state !== 'working' || stopping || !connected}
               onAnswer={answers => api.wf.answerQuestion(activeKey, { turn_id: item.id, request_id: batch.request_id, answers })}
             />
           ))}
@@ -375,13 +386,15 @@ export function AgentExchangeRow({
       {remainingProposals.length > 0 && (
         <ProposalGroup
           proposals={remainingProposals}
-          animateEntry={!!item.fresh && !preview}
-          disabled={preview || locked || !connected || busy || binding.status === 'running'}
+          stageTarget={stageTarget}
+          animateEntry={!!item.fresh}
+          disabled={locked || !connected || busy || (matchesStage && binding.status === 'running')}
           beforeWrite={onBeforeWrite}
           onUpdate={onShotUpdate}
           onChange={onUpdateProposal}
           onRegenerateComposer={p => onResend(p.target.instruction, item.attachments)}
           onDismiss={pid => onDismissProposal(item.id, pid)}
+          onGoToTarget={onGoToTarget}
         />
       )}
 
@@ -390,29 +403,27 @@ export function AgentExchangeRow({
           key={operation.operation_id}
           operation={operation}
           update={onUpdateOperation}
-          animateEntry={!!item.fresh && !preview}
-          disabled={preview || locked || !connected}
+          animateEntry={!!item.fresh}
+          disabled={locked || !connected}
           reconciling={!syncStalled}
           onRefresh={onRefreshOperations}
         />
       ))}
 
-      {!preview && (
-        <AnimatePresence initial={false}>
-          {showStaleConflict && (
-            <ConflictBar
-              key="stale"
-              conflict={{ kind: 'stale' }}
-              disabled={locked || busy || !connected}
-              onRegenerate={() => {
-                onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })
-                onResend(item.user, item.attachments, item.command ?? undefined)
-              }}
-              onKeep={() => onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })}
-            />
-          )}
-        </AnimatePresence>
-      )}
+      <AnimatePresence initial={false}>
+        {showStaleConflict && (
+          <ConflictBar
+            key="stale"
+            conflict={{ kind: 'stale' }}
+            disabled={locked || busy || !connected}
+            onRegenerate={() => {
+              onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })
+              onResend(item.user, item.attachments, item.command ?? undefined)
+            }}
+            onKeep={() => onAmend(item.id, { state: item.state === 'stale' ? 'done' : item.state, staleDismissed: true })}
+          />
+        )}
+      </AnimatePresence>
 
       {item.state === 'error' && !item.instructions && (
         <AgentErrorRow
@@ -420,7 +431,6 @@ export function AgentExchangeRow({
           connected={connected}
           hostHealthySeq={hostHealthySeq}
           hostDisconnectWatermark={hostDisconnectWatermark}
-          preview={preview}
           locked={locked}
           busy={busy}
           onAction={onErrorAction}
@@ -437,25 +447,38 @@ export function AgentExchangeRow({
                 ? chat.editorSaveFailedShort
                 : chat.editorSaveFailed(errorCopy(secondarySaveError.code).text)}
           </span>
-          {!preview && secondarySaveError.hasSnapshot && !binding.workspace && (
-            <div className="agent-links">
-              <button
-                type="button" className="mini-link"
-                disabled={locked || busy || applyingRecovered || binding.status === 'running'}
-                onClick={async () => {
-                  if (needsLegacyConfirm && !confirmLegacyOverwrite) { setConfirmLegacyOverwrite(true); return }
-                  setApplyingRecovered(true)
-                  try { await onApplyRecoveredEditor(item, needsLegacyConfirm); setConfirmLegacyOverwrite(false) } finally { setApplyingRecovered(false) }
-                }}
-              >
-                {applyingRecovered ? chat.applyingRecoveredEditor : confirmLegacyOverwrite ? chat.confirmOverwriteApply : chat.applyRecoveredEditor}
-              </button>
-              {confirmLegacyOverwrite && (
-                <button type="button" className="mini-link" disabled={applyingRecovered} onClick={() => setConfirmLegacyOverwrite(false)}>
-                  {C.vars.cancel}
+          {secondarySaveError.hasSnapshot && (
+            matchesStage && !binding.workspace ? (
+              <div className="agent-links">
+                <button
+                  type="button" className="mini-link"
+                  disabled={locked || busy || applyingRecovered || binding.status === 'running'}
+                  onClick={async () => {
+                    if (needsLegacyConfirm && !confirmLegacyOverwrite) { setConfirmLegacyOverwrite(true); return }
+                    setApplyingRecovered(true)
+                    try { await onApplyRecoveredEditor(item, needsLegacyConfirm); setConfirmLegacyOverwrite(false) } finally { setApplyingRecovered(false) }
+                  }}
+                >
+                  {applyingRecovered ? chat.applyingRecoveredEditor : confirmLegacyOverwrite ? chat.confirmOverwriteApply : chat.applyRecoveredEditor}
                 </button>
-              )}
-            </div>
+                {confirmLegacyOverwrite && (
+                  <button type="button" className="mini-link" disabled={applyingRecovered} onClick={() => setConfirmLegacyOverwrite(false)}>
+                    {C.vars.cancel}
+                  </button>
+                )}
+              </div>
+            ) : exchangeTarget.kind !== 'none' ? (
+              <div className="agent-links">
+                <button
+                  type="button"
+                  className="mini-link"
+                  onClick={() => onGoToTarget(exchangeTarget)}
+                >
+                  <ArrowUpRight size={12} />
+                  {chat.context.goToTarget}
+                </button>
+              </div>
+            ) : null
           )}
         </div>
       )}
@@ -481,7 +504,7 @@ export function AgentExchangeRow({
       {item.state === 'stopped' && (
         <span className="agent-stopped">
           {chat.status.stopped}
-          {!preview && !item.instructions && (
+          {!item.instructions && (
             <button
               type="button"
               className="mini-link"
@@ -494,14 +517,14 @@ export function AgentExchangeRow({
         </span>
       )}
 
-      {item.created_run_id && item.created_run_id !== binding.runId && !preview && (
+      {item.created_run_id && item.created_run_id !== binding.runId && (
         <button type="button" className="btn sm" disabled={locked} onClick={() => onOpenRun(item.created_run_id!)}>
           <Workflow size={13} />
           {chat.openDraft}
         </button>
       )}
 
-      {item.created_run_id && item.created_run_id === binding.runId && !item.applied && !preview && (
+      {item.created_run_id && item.created_run_id === binding.runId && !item.applied && (
         <span className="tag ok agent-applied">
           <Check size={12} />
           {chat.draftOpened}
@@ -514,7 +537,7 @@ export function AgentExchangeRow({
           className="btn sm"
           disabled={busy || locked}
           onClick={() => {
-            onRunAction(action)
+            onRunAction(action, item)
             onAmend(item.id, { action: null })
           }}
         >
