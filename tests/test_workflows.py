@@ -1133,9 +1133,60 @@ class StudioV3Tests(unittest.TestCase):
         bad_fl2va = "参考图与目标视频对齐：首帧 0.00 秒，尾帧 5.38 秒。\n\nintegrated_multimodal_description: [Shot 1] Morph smoothly."
         norm_fl2va = normalize_h3_prompt(bad_fl2va, workflow="fl2va", num_frames=124, has_first_image=True, has_last_image=True)
         self.assertTrue(
-            norm_fl2va.startswith("How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark"),
+            norm_fl2va.startswith(
+                "How the reference pictures align with the target video — "
+                "Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; "
+                "Picture 2 (from Shot 1) aligns with the 5.17-second mark of the target video.\n\nintegrated_multimodal_description:"
+            ),
             norm_fl2va,
         )
+
+        # Multi-shot FL2VA preserves final shot index [Shot 3] instead of hardcoding Shot 1
+        multi_fl2va = (
+            "参考图与目标视频对齐：首帧 0.00 秒，尾帧 7.29 秒。\n\n"
+            "integrated_multimodal_description: [Shot 1] Harbor dusk. [Shot 2] Lantern close-up. [Shot 3] Dawn pier.\n"
+            "overall_soundscape: Waves.\n"
+            "non_diegetic_music: Strings."
+        )
+        norm_multi_fl2va = normalize_h3_prompt(multi_fl2va, workflow="fl2va", num_frames=175, has_first_image=True, has_last_image=True)
+        self.assertTrue(
+            norm_multi_fl2va.startswith(
+                "How the reference pictures align with the target video — "
+                "Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; "
+                "Picture 2 (from Shot 3) aligns with the 7.29-second mark of the target video.\n\nintegrated_multimodal_description:"
+            ),
+            norm_multi_fl2va,
+        )
+
+        # Multi-shot L2VA preserves final shot index [Shot 3]
+        multi_l2va = (
+            "参考图与目标视频对齐：尾帧 7.29 秒。\n\n"
+            "integrated_multimodal_description: [Shot 1] Wide street. [Shot 2] Crossing rain. [Shot 3] Alley neon.\n"
+            "overall_soundscape: Rain.\n"
+            "non_diegetic_music: Synth."
+        )
+        norm_multi_l2va = normalize_h3_prompt(multi_l2va, workflow="fl2va", num_frames=175, has_first_image=False, has_last_image=True)
+        self.assertTrue(
+            norm_multi_l2va.startswith(
+                "How the reference pictures align with the target video — "
+                "<Picture 1> (from [Shot 3]) aligns with the 7.29-second mark of the target video.\n\nintegrated_multimodal_description:"
+            ),
+            norm_multi_l2va,
+        )
+
+        # Multi-shot I2VA keeps <Picture 1> anchored at [Shot 1] (0.00s)
+        norm_multi_i2va = normalize_h3_prompt(multi_l2va, workflow="fl2va", num_frames=175, has_first_image=True, has_last_image=False)
+        self.assertTrue(
+            norm_multi_i2va.startswith(
+                "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description:"
+            ),
+            norm_multi_i2va,
+        )
+
+        # Fallback bare Shot N without brackets still extracts final shot index
+        bare_l2va = "参考图与目标视频对齐：尾帧 5.17 秒。\n\nintegrated_multimodal_description: Shot 1 starts wide, Shot 4 finishes close."
+        norm_bare_l2va = normalize_h3_prompt(bare_l2va, workflow="fl2va", num_frames=124, has_first_image=False, has_last_image=True)
+        self.assertIn("<Picture 1> (from [Shot 4]) aligns with the 5.17-second mark", norm_bare_l2va)
 
         # Plain text without H3 structure is untouched
         self.assertEqual(normalize_h3_prompt("The camera tracks low.", workflow="fl2va", has_first_image=True), "The camera tracks low.")

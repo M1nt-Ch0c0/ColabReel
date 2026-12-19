@@ -505,7 +505,8 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(history(key, timeline=False), [])
                 self.assertIn("HOLD_ACTIVE_TURN", row["user"])
                 self.assertEqual(history(other_img), [])
-                self.assertIn(row["instructions"], host.requests[-1][-1]["content"])
+                self.assertIn(row["instructions"], host.turn_instructions[-1])
+                self.assertNotIn(row["instructions"], host.requests[-1][-1]["content"])
                 read_history = workflow_api.recent_exchanges
 
                 def complete_during_read(root, conversation):

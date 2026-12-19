@@ -19,10 +19,11 @@ from draw_studio.workflows.harness_paths import private_dir, profile_home
 from draw_studio.workflows.harness_store import HarnessStore, SessionTarget, derive_session_target
 from draw_studio.workflows.prompt_rules import PromptConversation
 from draw_studio.workflows.session_sync import (
+    _merge_tools_lossless,
     deterministic_sync_turn_id,
     merge_synced_turns,
     redact_sync_text,
-    strip_studio_prompt_wrappers,
+    sanitize_projected_turn,
 )
 from draw_studio.workflows.workbench_prompt import build_context_note, workbench_system_prompt
 from tests.harness_fixture import local_runtime, patch_env, stateful_model
@@ -215,11 +216,26 @@ def test_merge_synced_turns_all_five_cases_and_redaction():
     assert bridge_secret not in redacted
     assert "base64," not in redacted
 
-    # Wrapper stripper unwraps context note + legacy history + skill invocation cleanly.
-    wrapped = "[当前界面上下文] 工作区=workflow\n\n请使用技能 h3-prompt-writing 处理以下请求：\n镜头缓推"
-    clean_u, inferred_cmd = strip_studio_prompt_wrappers(wrapped, rpc_id="a" * 32)
-    assert clean_u == "/h3-prompt-writing 镜头缓推"
-    assert inferred_cmd == {"name": "h3-prompt-writing", "args": "镜头缓推", "source": "skill"}
+    # sanitize_projected_turn redacts user text directly without second-pass wrapper stripping.
+    sanitized_cmd_turn = sanitize_projected_turn(
+        {
+            "rpc_id": "a" * 32,
+            "user": f"/h3-prompt-writing 镜头缓推 {bridge_secret}",
+            "command": {"name": "h3-prompt-writing", "args": "镜头缓推", "source": "skill"},
+            "answer": "ok",
+            "tools": [],
+            "blocks": [],
+            "state": "done",
+            "dsh_created_at": 1000,
+            "dsh_start_seq": 1,
+            "dsh_end_seq": 2,
+        },
+        default_created_at=1000,
+        extra_secrets=(bridge_secret,),
+    )
+    assert sanitized_cmd_turn is not None
+    assert sanitized_cmd_turn["user"] == "/h3-prompt-writing 镜头缓推 ***"
+    assert sanitized_cmd_turn["command"] == {"name": "h3-prompt-writing", "args": "镜头缓推", "source": "skill"}
 
     # Case 1 + Case 2 + Case 3 on bootstrapped session (session_last_dsh_seq=5):
     existing = [
@@ -874,13 +890,13 @@ def test_context_note_three_transitions_system_prompt_editor_stripping_and_paral
         ed_vid = EditorTools(rt, {"topic": "", "workflow": {"name": "", "steps": []}}, workspace="video")
         ed_r2 = EditorTools(rt, {"topic": "B", "workflow": r2["workflow"]}, run_id=r2["id"], workspace="workflow")
 
-        note_iv = build_context_note(ed_vid, prior_workspace="image", dynamic_system_prompt=True)
+        note_iv = build_context_note(ed_vid, prior_workspace="image")
         assert "工作区切换：已切至视频创作台" in note_iv
-        note_vi = build_context_note(ed_img, prior_workspace="video", dynamic_system_prompt=True)
+        note_vi = build_context_note(ed_img, prior_workspace="video")
         assert "工作区切换：已切至图片创作台" in note_vi
-        note_cw = build_context_note(ed_r2, prior_workspace="image", dynamic_system_prompt=True)
+        note_cw = build_context_note(ed_r2, prior_workspace="image")
         assert "工作区切换：已切至工作流画布" in note_cw
-        note_ab = build_context_note(ed_r2, prior_workspace="workflow", prior_run_id=r1["id"], dynamic_system_prompt=True)
+        note_ab = build_context_note(ed_r2, prior_workspace="workflow", prior_run_id=r1["id"])
         assert f"目标切换：已从运行 {r1['id']} 切至运行 {r2['id']}" in note_ab
 
         # 2. RECENT_EXCHANGES_CAP = 60 + superseded editor snapshot stripping (preserving unresolved failures!).
@@ -1213,23 +1229,160 @@ def test_empty_log_epoch_reset_preserves_subsequent_epoch2_turns_and_middle_inse
     assert mid_res.latest_preview == "最新第三轮答复"
 
 
-def test_strip_prompt_rubric_guard_and_truncated_case_insensitive_base64_scrub():
-    """#58 Finding #3: Never strip user-typed 写作要求 on normal chat; strip on prompt-writing turns; scrub short/uppercase data URIs."""
-    # Normal chat turn (header already stripped by plugin, has 32-hex rpc_id) containing literal 写作要求 -> preserved!
-    normal_msg = "请帮我写一段台词\n\n写作要求\n保持克制，不要夸张"
-    cleaned_normal, cmd_normal = strip_studio_prompt_wrappers(normal_msg, rpc_id="a" * 32)
-    assert cleaned_normal == normal_msg
-    assert cmd_normal is None
-
-    # Prompt-writing turn WITH [当前界面上下文] 当前是提示词写作回合 header -> rubric stripped cleanly!
-    writing_msg = "[当前界面上下文] 当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。\n\n脚本步骤\n\n霓虹雨夜\n\n写作要求\n输出 JSON"
-    cleaned_writing, _ = strip_studio_prompt_wrappers(writing_msg, rpc_id="b" * 32)
-    assert cleaned_writing == "脚本步骤\n\n霓虹雨夜"
-
+def test_redact_short_uppercase_data_uri_and_structural_tool_only_parity():
+    """Verify data-URI scrubbing and Wave 1 structural tool-only parity without localized string checks."""
     # Truncated and uppercase data:image/...;base64 URI (<64 chars) is scrubbed!
     short_uri = 'tool failed: {"preview":"DATA:IMAGE/PNG;base64,iVBORw0KGgoAAAANSUhEUg"}'
     scrubbed = redact_sync_text(short_uri)
     assert "iVBORw0K" not in scrubbed
     assert "[image]" in scrubbed
+
+    # Structural tool-only parity matches regardless of synthetic summary wording, and never persists _synthetic_tool_answer.
+    local_rows = [
+        {
+            "id": "a" * 32,
+            "user": "调整一下参数",
+            "answer": "Done 1 tool call.",
+            "tools": [{"name": "studio_edit_workflow", "ok": True}],
+            "blocks": [],
+            "workspace": "workflow",
+            "state": "done",
+            "origin": "studio",
+        },
+        {
+            "id": "b" * 32,
+            "user": "再检查一下",
+            "answer": "已按要求修改并确认。",
+            "tools": [{"name": "studio_read_context", "ok": True}],
+            "blocks": [{"type": "text", "block_id": "msg-authored-1", "text": "已按要求修改并确认。"}],
+            "workspace": "workflow",
+            "state": "done",
+            "origin": "studio",
+        },
+    ]
+    synced_turns = [
+        {
+            "rpc_id": None,
+            "user": "调整一下参数",
+            "answer": "",
+            "tools": [{"name": "studio_edit_workflow", "ok": True}],
+            "blocks": [],
+            "state": "done",
+            "origin": "studio",
+            "dsh_created_at": 4000,
+            "dsh_start_seq": 1,
+            "dsh_end_seq": 2,
+        },
+        {
+            "rpc_id": None,
+            "user": "再检查一下",
+            "answer": "",
+            "tools": [{"name": "studio_read_context", "ok": True}],
+            "blocks": [],
+            "state": "done",
+            "origin": "studio",
+            "dsh_created_at": 4000,
+            "dsh_start_seq": 3,
+            "dsh_end_seq": 4,
+        },
+    ]
+    res = merge_synced_turns(
+        local_rows,
+        synced_turns,
+        dsh_session_id="wr_struct",
+        dsh_created_at=4000,
+        session_last_dsh_seq=None,
+        workspace="workflow",
+    )
+    # Row 0 matched structurally (no authored text block); Row 1 has authored block_id so tool-only synced turn did not overwrite it and appended instead.
+    assert res.rows[0]["dsh_end_seq"] == 2
+    assert res.rows[1].get("dsh_end_seq") is None
+    assert res.added_count == 1
+    assert all("_synthetic_tool_answer" not in row for row in res.rows)
+
+
+def test_real_call_id_propagation_and_lossless_studio_tool_deduplication(tmp_path: Path):
+    """Wave 1: agent_bridge propagates DSH exec.callId (with fallback) and session_sync deduplicates studio_* tools by call_id."""
+    from draw_studio.workflows.agent_bridge import ToolBridge
+
+    with local_runtime(tmp_path) as rt:
+        ed = EditorTools(rt, {"topic": "港湾", "workflow": {"name": "港湾", "steps": []}}, scope="wr_" + "1" * 32, workspace="workflow")
+        bridge = ToolBridge(runtime=rt)
+        emitted: list[dict] = []
+        cancel = threading.Event()
+
+        with bridge.bind(ed, emitted.append, cancel, session_id="sess_call_id"):
+            # 1. Explicit real call_id from plugin is trimmed & preserved on both start and result events.
+            bridge.handle("/tool", {"session_id": "sess_call_id", "name": "studio_read_context", "args": {}, "call_id": "  call_dsh_001  "})
+            assert [ev["call_id"] for ev in emitted[-2:]] == ["call_dsh_001", "call_dsh_001"]
+
+            # 2. Overlong call_id is capped to 120 chars.
+            long_cid = "c" * 200
+            bridge.handle("/tool", {"session_id": "sess_call_id", "name": "studio_read_context", "args": {}, "call_id": long_cid})
+            assert [ev["call_id"] for ev in emitted[-2:]] == ["c" * 120, "c" * 120]
+
+            # 3. Omitted or blank call_id falls back to 16-hex secrets.token_hex(8).
+            bridge.handle("/tool", {"session_id": "sess_call_id", "name": "studio_read_context", "args": {}})
+            fb1 = emitted[-2]["call_id"]
+            assert emitted[-1]["call_id"] == fb1 and len(fb1) == 16 and all(ch in "0123456789abcdef" for ch in fb1)
+
+            bridge.handle("/tool", {"session_id": "sess_call_id", "name": "studio_read_context", "args": {}, "call_id": "   "})
+            fb2 = emitted[-2]["call_id"]
+            assert emitted[-1]["call_id"] == fb2 and len(fb2) == 16 and fb2 != fb1
+
+    # 4. _merge_tools_lossless deduplicates studio_* tools by matching call_id while preserving Studio summary/code
+    #    and keeping two distinct calls to the same studio_* tool separate.
+    existing_tools = [
+        {"name": "studio_edit_workflow", "op": "edit", "ok": True, "call_id": "call_dsh_001", "summary": "已保存 3 步"},
+        {"name": "studio_edit_workflow", "op": "edit", "ok": False, "call_id": "call_dsh_002", "code": "revision_conflict", "error": "版本冲突"},
+    ]
+    synced_tools = [
+        {"name": "studio_edit_workflow", "op": "edit", "ok": True, "call_id": "call_dsh_001"},
+        {"name": "studio_edit_workflow", "op": "edit", "ok": False, "call_id": "call_dsh_002"},
+        {"name": "studio_read_context", "ok": True, "call_id": "call_dsh_003"},
+    ]
+    merged = _merge_tools_lossless(existing_tools, synced_tools)
+    assert len(merged) == 3
+    assert [t["call_id"] for t in merged] == ["call_dsh_001", "call_dsh_002", "call_dsh_003"]
+    assert merged[0]["summary"] == "已保存 3 步"
+    assert merged[1]["code"] == "revision_conflict" and merged[1]["error"] == "版本冲突"
+
+    # End-to-end merge_synced_turns on a mid-turn disconnect row upgrades cleanly with zero duplicate studio_* tools.
+    mid_turn_row = {
+        "id": "9" * 32,
+        "user": "改一下工作流",
+        "answer": "本轮连接中断，请重试",
+        "tools": existing_tools,
+        "blocks": [{"type": "tool", **t} for t in existing_tools],
+        "workspace": "workflow",
+        "state": "error",
+        "error_code": "host_disconnected",
+        "origin": "studio",
+        "dsh_created_at": 5000,
+        "dsh_start_seq": 10,
+    }
+    res_sync = merge_synced_turns(
+        [mid_turn_row],
+        [{
+            "rpc_id": "9" * 32,
+            "user": "改一下工作流",
+            "answer": "已完成修改",
+            "tools": synced_tools,
+            "blocks": [{"type": "text", "text": "已完成修改"}],
+            "state": "done",
+            "origin": "studio",
+            "dsh_created_at": 5000,
+            "dsh_start_seq": 10,
+            "dsh_end_seq": 14,
+        }],
+        dsh_session_id="wr_dedup",
+        dsh_created_at=5000,
+        session_last_dsh_seq=8,
+        workspace="workflow",
+    )
+    assert res_sync.upgraded_ids == ["9" * 32]
+    assert [t["call_id"] for t in res_sync.rows[0]["tools"]] == ["call_dsh_001", "call_dsh_002", "call_dsh_003"]
+    assert res_sync.rows[0]["tools"][0]["summary"] == "已保存 3 步"
+
 
 

@@ -33,7 +33,7 @@ from .engine import RUN_ID_RE
 from .harness_errors import PERSISTED_ERROR_REASONS, HarnessError, host_disconnected_error
 from .harness_store import derive_session_target, opt_nonneg_int
 from .harness_telemetry import TurnTelemetry
-from .workbench_prompt import build_context_note, legacy_workbench_skill
+from .workbench_prompt import build_context_note
 
 DRAFT_KEY = re.compile(r"wr_[a-f0-9]{32}")
 COMPOSER_KEY = re.compile(r"cr_[a-f0-9]{32}")
@@ -312,22 +312,16 @@ def _has_interactive_exchanges(root, key: str) -> bool:
     return any(not row.get("background") and "instructions" not in row for row in recent_exchanges(root, key))
 
 
-def _workbench_skill(workflow: bool) -> str:
-    return legacy_workbench_skill(workflow)
-
-
 def _context_note(
     editor,
     *,
     prior_workspace: str | None = None,
     prior_run_id: str | None = None,
-    dynamic_system_prompt: bool = True,
 ) -> str:
     return build_context_note(
         editor,
         prior_workspace=prior_workspace,
         prior_run_id=prior_run_id,
-        dynamic_system_prompt=dynamic_system_prompt,
     )
 
 
@@ -1303,14 +1297,15 @@ def run_prompt_turn(runtime, conversation, guide, user, images, model, *, timeou
             editor,
             dsh_session_id,
             turn_id,
-            text + "\n\n写作要求\n" + guide,
+            text,
             prior,
             on_event,
             cancel,
             images=images,
             timeout_seconds=idle_seconds,
             max_seconds=timeout,
-            context_note="当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。",
+            context_note="",
+            instructions=f"当前是提示词写作回合。使用随消息提供的素材和要求直接回复成稿。\n\n写作要求\n{guide}",
             local_history=_direct_history(rows),
         )
         if cancel.is_set():
@@ -2395,12 +2390,10 @@ async def start_studio_turn(
     def run_driver(publish: Callable[[dict], None]) -> str:
         rows = recent_exchanges(runtime.root, conversation_key) if conversation_key else []
         prior = history_list or _history(rows)
-        has_dyn_prompt = bool(getattr(runtime.dsh, "has_capability", lambda _: False)("dynamic_system_prompt"))
         note = _context_note(
             editor,
             prior_workspace=_prior_workspace(rows),
             prior_run_id=_prior_run_id(rows),
-            dynamic_system_prompt=has_dyn_prompt,
         )
         return runtime.dsh.run_turn(
             editor,

@@ -46,7 +46,7 @@ RECONNECT_GRACE_S = 15.0
 REATTACH_CONFIRM_S = 5.0
 RECONNECT_SYNC_SETTLE_S = 1.5
 MAX_DISCONNECTED_KEYS = 32
-MIN_PLUGIN_VERSION = "1.6.0"
+MIN_PLUGIN_VERSION = "1.7.0"
 MAX_ACTIVE_HOST_TURNS = 64
 TURN_ID_HEX_RE = re.compile(r"^[a-f0-9]{32}$")
 _SEMVER_RE = re.compile(r"^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-([0-9A-Za-z.-]{1,32}))?(?:\+[0-9A-Za-z.-]{1,32})?$")
@@ -1274,6 +1274,7 @@ class DshBridge:
         cancel: threading.Event,
         *,
         context_note: str = "",
+        instructions: str = "",
         command: dict | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -1301,13 +1302,17 @@ class DshBridge:
             # Hosts treat timeout_seconds as a hard cap; the studio enforces the idle window itself
             # (stop_turn on silence), so hosts only need a backstop just past the absolute cap.
             "timeout_seconds": cap_seconds + HOST_DEADLINE_MARGIN_SECONDS,
-            "idle_timeout_seconds": idle_seconds,
             "interactive_questions": interactive_questions,
             **({"context_note": context_note} if context_note else {}),
             **({"command": command} if command else {}),
             **({"provider": provider} if provider else {}),
             **({"model": model} if model else {}),
         }
+        if instructions:
+            if self.has_capability("native_context"):
+                payload["turn_instructions"] = instructions
+            else:
+                payload["message"] = f"{message}\n\n{instructions}" if message else instructions
         if images:
             with self._lock:
                 supports_images = self._host_status.get("prompt_chat")
